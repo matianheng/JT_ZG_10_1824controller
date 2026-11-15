@@ -710,11 +710,11 @@ static void can_poll_rx(uint32_t now_ms)
         if (id == ID_HOST_HB) { g_host_hb_last_ms = now_ms; g_com_ok = 1; continue; }
         if (id == ID_SDO_RX) { sdo_handle(d); continue; }
         if (id == ID_QH6546) {
-            uint8_t b1 = d[0];  /* v2.11 回退到 v2.8：过卷切断暂不启用（v2.9/v2.10 的 0x192 改动导致动作丢失，先恢复动作） */
+            uint8_t b1 = d[1];  /* v2.12：0x192 正确解码读 d[1]（upload-10 实测：副钩 bit0、主钩 bit1；手册 bit8/bit7 是错的） */
             uint8_t b4 = d[3];  /* byte4（1-based）= data[3] */
             /* 厂家资料 1-based 记位：bit8=0x80、bit7=0x40；待实车核对 */
-            g_over_hoist_aux  = (b1 & (1u << 7)) != 0;  /* v2.11 回退：按 v2.8（手册 bit8），切断暂不触发，先恢复动作 */
-            g_over_hoist_main = (b1 & (1u << 6)) != 0;  /* v2.11 回退：按 v2.8（手册 bit7），切断暂不触发，先恢复动作 */
+            g_over_hoist_aux  = (b1 & 0x01) != 0;  /* v2.12：d[1] bit0 = 副钩过卷 */
+            g_over_hoist_main = (b1 & 0x02) != 0;  /* v2.12：d[1] bit1 = 主钩过卷 */
             g_proximity       = (b4 & (1u << 7)) != 0;  /* byte4 bit8 接近开关 */
             g_qh6546_last_ms  = now_ms;
         }
