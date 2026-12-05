@@ -194,6 +194,21 @@ static uint8_t is_confirmed_valve(uint8_t idx)
     return (idx == 15u) || (idx == 16u) || (idx == 23u) ||
            (idx == 25u) || (idx == 35u) || (idx == 42u);
 }
+/* 屏蔽脚占位：推杆输出 J2-17 推杆伸（线154）/ J2-18 推杆缩（线155）
+ * （2026-11-16）。推杆在 kPins 表里的步号从未测过，这里不能编造步号填表——
+ * 填错等于没屏蔽。填表方法（只能在台架上）：输出端空载（不接阀线圈）、
+ * 万用表量对地 24V、单脚短时通电，确认步号后把对应 idx 填进本函数，并
+ * 接上限位互锁（J2-12 缩到位 / J2-13 伸到位），驱动时到位必须立即断电。
+ * 在此之前 tele_hunt 只能在台架上跑（输出空载、发动机熄火），严禁上车轮扫：
+ * 每步 15 秒足够把推杆顶到头憋坏，2026-11-16 已因此烧坏一块 DL-IO1824G
+ * （约 2000 元，换新控制器+原厂程序才恢复）。输入脚（J1-6/7/8/10/11/
+ * 12/13/14/15、J2-1/2/12/13）走 ADC 采样、配成模拟模式，不在轮扫表里，
+ * 任何代码都不得把它们配成输出或写 24V。J1-3（本车未接线）同样永不驱动。 */
+static uint8_t is_shielded_step(uint8_t idx)
+{
+    (void)idx;
+    return 0;  /* 推杆步号未测：暂无已知的屏蔽步号，见上——严禁编造步号 */
+}
 /* 主控阀 J1-2（PC15，步26），hunt 时由主令开关直接驱动，不参与轮扫 */
 static const Pin kValveMaster = {GPIOC_BASE, 15};
 
@@ -347,7 +362,12 @@ int main(void)
        跳过已确认的 5 个阀脚；主控阀由主令开关直接驱动 */
     uint8_t  step = 0;              /* 当前步下标 0..44 */
     uint32_t step_t = 0;
-    pin_write(&kPins[0], 1);
+    /* 屏蔽 2026-11-16：首步也要跳过已确认阀与屏蔽脚，不得直接写步 0 */
+    while (is_confirmed_valve(step) || is_shielded_step(step)) {
+        step++;
+        if (step >= PIN_COUNT) step = 0;
+    }
+    pin_write(&kPins[step], 1);
 
     for (;;) {
         Sweep s = sweep_all();
@@ -374,7 +394,7 @@ int main(void)
             do {
                 step++;
                 if (step >= PIN_COUNT) step = 0;
-            } while (is_confirmed_valve(step));
+            } while (is_confirmed_valve(step) || is_shielded_step(step));
             pin_write(&kPins[step], 1);
             step_t = ms;
         }

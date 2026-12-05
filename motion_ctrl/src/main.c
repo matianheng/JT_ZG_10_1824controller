@@ -333,6 +333,20 @@ static const Pin kValveWinchMainDn = {GPIOB_BASE, 10};  /* J1-23 主卷落 步16
 static const Pin kValveWinchAuxUp = {GPIOB_BASE, 5};  /* J2-4 副卷起 步11 PB5（v2.8 按 kPins 表重数：步10=PB4、步11=PB5；v2.7 的 PB9=步15、v2.6 的 PB15=步19，作废） */
 static const Pin kValveWinchAuxDn = {GPIOD_BASE, 10}; /* J2-5 副卷落 步33 PD10（v2.8 按 kPins 表重数：步32=PD7、步33=PD10；v2.7 的 PD7=步32 为延迟修正候选、v2.6 的 PD11=步34，作废） */
 
+/* ================= 屏蔽：推杆输出 J2-17/J2-18（2026-11-16） =================
+ * 事故：实车刷入 diag_e1（前半 22 脚置高）后，次日 6 节臂推杆
+ * （J2-17 推杆伸 线154 / J2-18 推杆缩 线155）被顶到头仍持续得电憋压，
+ * 输出驱动烧坏，旧 DL-IO1824G 报废（约 2000 元），换新控制器+原厂程序才恢复。
+ * 本文件已屏蔽（无需改逻辑）：all_outputs_low() 每轮把 45 脚全部写 0，
+ * 随后只按逻辑写上面 9 个已确认阀脚——推杆脚不在 9 阀表里，永不写 1；
+ * 推杆在 kPins 表里的步号从未测过，任何人不得编造步号把它加进驱动表。
+ * J1-3 油路切换阀（本车未接线）同样永不驱动。
+ * 输入与输出严格区分：输入脚 J1-6/7/8/10/11/12/13/14/15、J2-1/2/12/13
+ * 走 ADC 采样，在 main() 里配成模拟模式（gpio_analog），不在 kPins 输出
+ * 表里——任何代码都不得把它们配成输出或写 24V，向开关/传感器回灌 24V
+ * 会烧输入回路。推杆以后要驱动，必须先在台架上测出步号并接上限位互锁
+ * （J2-12 缩到位 / J2-13 伸到位），驱动时到位必须立即断电。
+ * ========================================================================== */
 /* ---- 全部 45 个 DO 候选脚（同 diag_mimic 的 kPins；v2.1 起全部显式置低，
       只留已确认阀按逻辑驱动，杜绝未驱动脚悬空默认导通干扰） ---- */
 static const Pin kPins[] = {
@@ -710,11 +724,11 @@ static void can_poll_rx(uint32_t now_ms)
         if (id == ID_HOST_HB) { g_host_hb_last_ms = now_ms; g_com_ok = 1; continue; }
         if (id == ID_SDO_RX) { sdo_handle(d); continue; }
         if (id == ID_QH6546) {
-            uint8_t b1 = d[0];  /* v2.11 回退到 v2.8：过卷切断暂不启用（v2.9/v2.10 的 0x192 改动导致动作丢失，先恢复动作） */
+            uint8_t b1 = d[1];  /* v2.12：0x192 正确解码读 d[1]（upload-10 实测：副钩 bit0、主钩 bit1；手册 bit8/bit7 是错的） */
             uint8_t b4 = d[3];  /* byte4（1-based）= data[3] */
             /* 厂家资料 1-based 记位：bit8=0x80、bit7=0x40；待实车核对 */
-            g_over_hoist_aux  = (b1 & (1u << 7)) != 0;  /* v2.11 回退：按 v2.8（手册 bit8），切断暂不触发，先恢复动作 */
-            g_over_hoist_main = (b1 & (1u << 6)) != 0;  /* v2.11 回退：按 v2.8（手册 bit7），切断暂不触发，先恢复动作 */
+            g_over_hoist_aux  = (b1 & 0x01) != 0;  /* v2.12：d[1] bit0 = 副钩过卷 */
+            g_over_hoist_main = (b1 & 0x02) != 0;  /* v2.12：d[1] bit1 = 主钩过卷 */
             g_proximity       = (b4 & (1u << 7)) != 0;  /* byte4 bit8 接近开关 */
             g_qh6546_last_ms  = now_ms;
         }
