@@ -62,7 +62,7 @@ fi
 # 每换步号全量重配，避免 CMake 缓存里的旧 -DTRIAL_STEP 残留
 rm -rf build
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake \
-      -DCMAKE_C_FLAGS="-DTRIAL_STEP=$STEP" > /dev/null
+      -DTRIAL_STEP=$STEP > /dev/null
 cmake --build build
 # 填充到与原厂 dl1824.bin 相同的 189551 字节（不足填 0xFF，超长报错）
 python3 - << 'PYEOF'
