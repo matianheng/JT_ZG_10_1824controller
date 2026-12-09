@@ -890,6 +890,13 @@ int main(void)
     STK_LOAD = 16000u - 1u;
     STK_VAL = 0;
     STK_CTRL = (1u << 2) | (1u << 1) | 1u;  /* 处理器时钟 + 中断 + 使能 */
+    /* bootloader 可能留着外设中断使能；咱们向量表只有16项，任何IRQ
+       都会跳飞。开总中断前先关全部NVIC中断并清挂起，只留SysTick。 */
+    for (int i = 0; i < 8; i++) {
+        REG32(0xE000E180u + (uint32_t)i * 4u) = 0xFFFFFFFFu;  /* NVIC ICER */
+        REG32(0xE000E280u + (uint32_t)i * 4u) = 0xFFFFFFFFu;  /* NVIC ICPR */
+    }
+    REG32(CAN1_BASE + 0x14u) = 0;  /* CAN IER 全关，接收走轮询 */
     __asm volatile ("cpsie i");  /* bootloader 可能关中断跳转，旧轮询版不受影响，中断版必须开 */
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
