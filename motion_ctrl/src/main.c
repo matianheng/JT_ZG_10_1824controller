@@ -469,17 +469,21 @@ static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定�
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
 static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
 
-/* SysTick 1ms 中断节拍（2026-12-09 修慢约两成：旧版主循环每轮只
-   ms+=5，但轮内工作约 1.15ms 没计入，708 实测 1.23s、PDO 120ms，
-   屏看门狗 0.8s 只认 708 会误报总线故障。改为中断真实计时，
-   delay 不再重置 STK_VAL/LOAD。SysTick 在 main 里使能，delay 只在
-   使能后调用。 */
-static volatile uint32_t g_ms_tick = 0;
-void SysTick_Handler(void) { g_ms_tick++; }
+/* 真实毫秒计时（2026-12-09）：旧版主循环每轮只 ms+=5，轮内工作
+   约1.15ms没计入，708实测1.23s、PDO 120ms。SysTick中断版台架
+   出现喂198后挂死（向量表仅16项，开总中断风险大），改用DWT
+   周期计数器轮询计时：不开任何中断，16MHz下16000周期=1ms，
+   CYCCNT 32位回绕用无符号差处理。SysTick仅作delay_us基准。 */
+#define DWT_CYCCNT REG32(0xE0001004u)
+static uint32_t g_cyc_base = 0;
+static uint32_t ms_now(void)
+{
+    return (DWT_CYCCNT - g_cyc_base) / 16000u;
+}
 static void delay_ms(uint32_t ms)
 {
-    uint32_t start = g_ms_tick;
-    while ((g_ms_tick - start) < ms) { }
+    uint32_t start = DWT_CYCCNT;
+    while ((DWT_CYCCNT - start) < ms * 16000u) { }
 }
 static void delay_us(uint32_t us)
 {
@@ -884,20 +888,15 @@ int main(void)
     clock_force_hsi16();
     RCC_AHB1ENR |= 0x1Fu;  /* GPIOA-E 时钟 */
     RCC_APB2ENR |= (1u << 8) | (1u << 9) | (1u << 10);  /* ADC1/2/3 时钟 */
-    /* SysTick：1ms 节拍基准。先把向量表指到应用基址，bootloader
-       未必替咱们设 VTOR，不设中断会跳进 bootloader 的向量表。 */
-    REG32(0xE000ED08u) = 0x08010000u;  /* SCB->VTOR = 应用基址 */
+    /* SysTick仅作delay_us基准，不开中断（向量表仅16项，开总中断
+       台架实测喂帧挂死）。毫秒计时走DWT周期计数器轮询。 */
     STK_LOAD = 16000u - 1u;
     STK_VAL = 0;
-    STK_CTRL = (1u << 2) | (1u << 1) | 1u;  /* 处理器时钟 + 中断 + 使能 */
-    /* bootloader 可能留着外设中断使能；咱们向量表只有16项，任何IRQ
-       都会跳飞。开总中断前先关全部NVIC中断并清挂起，只留SysTick。 */
-    for (int i = 0; i < 8; i++) {
-        REG32(0xE000E180u + (uint32_t)i * 4u) = 0xFFFFFFFFu;  /* NVIC ICER */
-        REG32(0xE000E280u + (uint32_t)i * 4u) = 0xFFFFFFFFu;  /* NVIC ICPR */
-    }
-    REG32(CAN1_BASE + 0x14u) = 0;  /* CAN IER 全关，接收走轮询 */
-    __asm volatile ("cpsie i");  /* bootloader 可能关中断跳转，旧轮询版不受影响，中断版必须开 */
+    STK_CTRL = (1u << 2) | 1u;  /* 处理器时钟 + 使能，无中断 */
+    REG32(0xE000EDFCu) |= (1u << 24);  /* DEMCR TRCENA */
+    DWT_CYCCNT = 0;
+    REG32(0xE0001000u) |= 1u;          /* DWT_CTRL CYCCNTENA */
+    g_cyc_base = DWT_CYCCNT;
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
        不单配输出，由下面的 all_outputs_low() 循环统一置低 */
@@ -941,7 +940,7 @@ int main(void)
     uint16_t di_mode_raw = 0;
     uint8_t  dump_slot = 0;
     for (;;) {
-        ms = g_ms_tick;                   /* 真实毫秒（SysTick 中断） */
+        ms = ms_now();                    /* 真实毫秒（DWT 轮询） */
         REG32(0x40003000u) = 0xAAAAu;     /* IWDG 喂狗 */
         can_poll_rx(ms);                  /* 收 NMT/主机心跳/SDO/ID 192（每轮至多 8 帧） */
 
@@ -1084,7 +1083,7 @@ int main(void)
         }
 
         if ((REG32(0x40006418u) & (1u << 2)) != 0) can_init_250k();  /* Bus-Off 自恢复 */
-        delay_ms(5);  /* 节拍由 g_ms_tick 计，轮内工作时间不再丢失 */
+        delay_ms(5);  /* DWT 计时，轮内工作时间不再丢失 */
     }
     return 0;
 }
