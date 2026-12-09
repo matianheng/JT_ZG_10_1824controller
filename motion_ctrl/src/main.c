@@ -658,14 +658,18 @@ static void send_pdos(void)
     d[2] = (uint8_t)(g_ang_cdeg & 0xFF); d[3] = (uint8_t)((g_ang_cdeg >> 8) & 0xFF);
     d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_ANG, d);
-    /* 0x1B8 压力：P1/P2（0.01MPa）；bytes4-7 未识别（基线恒 596/36），发 0 */
-    d[0] = (uint8_t)(g_p1_001mpa & 0xFFu); d[1] = (uint8_t)(g_p1_001mpa >> 8);
-    d[2] = (uint8_t)(g_p2_001mpa & 0xFFu); d[3] = (uint8_t)(g_p2_001mpa >> 8);
-    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x1B8 压力（屏格式，2026-12-09 重读核对）：字节0-1=P1 原始、
+     * 2-3=P1 MPa×100、4-5=P2 原始、6-7=P2 MPa×100，小端 */
+    d[0] = (uint8_t)(g_p1_raw & 0xFFu);   d[1] = (uint8_t)(g_p1_raw >> 8);
+    d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
+    d[4] = (uint8_t)(g_p2_raw & 0xFFu);   d[5] = (uint8_t)(g_p2_raw >> 8);
+    d[6] = (uint8_t)(g_p2_001mpa & 0xFFu); d[7] = (uint8_t)(g_p2_001mpa >> 8);
     (void)can_send(ID_PDO_PRES, d);
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
     d[0] = g_io_b0; d[1] = 0; d[2] = 0x08u; d[3] = 0;
-    d[4] = g_io_b4; d[5] = 0; d[6] = 0; d[7] = 0x05u;
+    /* 字节7：屏读 bit2=五节/bit1=六节（2026-12-09 重读）；bit0 基线恒1，保留 */
+    d[4] = g_io_b4; d[5] = 0; d[6] = 0;
+    d[7] = (uint8_t)(0x01u | (g_boom_sec ? 0x02u : 0x04u));
     (void)can_send(ID_PDO_IO, d);
     /* 0x298 吊重：额定/实际/百分比×100/修正前（屏帧格式） */
     if (g_torque_ok) torque_fill_298(d, &g_torque);
@@ -708,7 +712,7 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2010u: if (sub != 1) return 0; *val = g_duty; *writable = 1; return 1;
     case 0x2011u: if (sub != 1) return 0; *val = g_struct; *writable = 1; return 1;
     case 0x2022u: if (sub != 1) return 0; *val = g_vehicle; *writable = 1; return 1;
-    case 0x2028u: if (sub != 0) return 0; *val = g_boom_sec; *writable = 1; return 1;
+    case 0x2028u: if (sub != 1) return 0; *val = g_boom_sec; *writable = 1; return 1; /* 屏用子索引1 */
     default: return 0;
     }
 }
