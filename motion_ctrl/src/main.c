@@ -472,13 +472,24 @@ static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量
 /* 真实毫秒计时（2026-12-09）：旧版主循环每轮只 ms+=5，轮内工作
    约1.15ms没计入，708实测1.23s、PDO 120ms。SysTick中断版台架
    出现喂198后挂死（向量表仅16项，开总中断风险大），改用DWT
-   周期计数器轮询计时：不开任何中断，16MHz下16000周期=1ms，
-   CYCCNT 32位回绕用无符号差处理。SysTick仅作delay_us基准。 */
+   周期计数器轮询计时：不开任何中断，16MHz下16000周期=1ms。
+   CYCCNT 32位约268秒回绕，不能直接 (now-base)/16000 当毫秒
+   （回绕瞬间 ms 跳回0，ms-last 无符号差变巨大，误触发192/主机
+   超时切阀）；改增量累加：每轮取周期增量累进毫秒计数，单调
+   不回跳。主循环约6ms一轮，远小于268秒回绕周期，增量无歧义。
+   SysTick仅作delay_us基准。 */
 #define DWT_CYCCNT REG32(0xE0001004u)
-static uint32_t g_cyc_base = 0;
+static uint32_t g_cyc_last = 0;   /* 上次 ms_now 的 CYCCNT */
+static uint32_t g_cyc_rem  = 0;   /* 不足1ms的周期余数 */
+static uint32_t g_ms_acc   = 0;   /* 单调毫秒计数 */
 static uint32_t ms_now(void)
 {
-    return (DWT_CYCCNT - g_cyc_base) / 16000u;
+    uint32_t now = DWT_CYCCNT;
+    uint32_t total = g_cyc_rem + (now - g_cyc_last);
+    g_cyc_last = now;
+    g_ms_acc += total / 16000u;
+    g_cyc_rem = total % 16000u;
+    return g_ms_acc;
 }
 static void delay_ms(uint32_t ms)
 {
@@ -896,7 +907,7 @@ int main(void)
     REG32(0xE000EDFCu) |= (1u << 24);  /* DEMCR TRCENA */
     DWT_CYCCNT = 0;
     REG32(0xE0001000u) |= 1u;          /* DWT_CTRL CYCCNTENA */
-    g_cyc_base = DWT_CYCCNT;
+    g_cyc_last = DWT_CYCCNT;
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
        不单配输出，由下面的 all_outputs_low() 循环统一置低 */
