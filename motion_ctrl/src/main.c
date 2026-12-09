@@ -269,16 +269,19 @@
 /* 0x2D8 故障位图（自研定义；厂家位图无文档，基线全 0） */
 #define FLT_QH_TIMEOUT (1u << 0) /* ID 0x192 超时（>500ms） */
 #define FLT_HOST_TIMEOUT (1u << 1) /* 主机心跳超时（>8s） */
-#define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <400，约 <2mA） */
+#define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <=16，断线实测 0） */
 #define FLT_P2_OPEN    (1u << 3) /* P2 断线 */
 
-/* P1/P2 压力换算（假定，待台架核对）：采样电阻约 250Ω（5V→4060 锚点），
- * PT400 量程 0~400bar，4mA 活零点对应原始值 819（4mA×250Ω=1V）。
- * 0.01MPa 单位值 = (raw-819)×4000/3276；raw<400 判断线。 */
-#define P_RAW_ZERO  819u
-#define P_RAW_OPEN  400u
-#define P_RAW_FULL  4095u
-#define P_BAR_FULL  400u
+/* P1/P2 压力换算（2026-12-09 台架五点标定）：传感器 PT400 量程
+ * 0~40MPa（选型冗余；实际大腔 0~12MPa、小腔 0~3MPa），4~20mA。
+ * 原始值-电流曲线高段压缩，用五点分段线性插值（原始值→0.01mA→0.01MPa）。
+ * 标定电流实数 = 名义 +0.10mA；断线 raw=0，4.1mA 时 raw 37/68，
+ * 断线阈值 raw<=16。日志见 p1/p2 五点 asc 与断线录制。 */
+#define P_RAW_OPEN  16u
+#define P_MPA_FULL_001 4000u /* 20mA = 40.00MPa */
+static const uint16_t kP1CalRaw[5] = {37u, 1201u, 1798u, 2085u, 2279u};
+static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
+static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -307,11 +310,12 @@
 #define DI_PSH_RET_SLOT (-1)     /* J2-12 推杆缩到位 */
 #define DI_PSH_RET_CH   (-1)
 
-/* P1/P2 压力输入格子（原厂固件逆向定案：共用 PC2，P1=槽0、P2=槽6） */
+/* P1/P2 压力输入格子（2026-12-09 台架灌电流实测：P1=槽0路1、P2=槽6路1；
+ * 原认的路9 饱和 4067 不可用。步0全低基线下前端即已工作，无使能脚） */
 #define P1_SLOT 0
-#define P1_CH   9
+#define P1_CH   1
 #define P2_SLOT 6
-#define P2_CH   9
+#define P2_CH   1
 
 /* 超载切断：已实现、默认关闭。原因：P1/P2 未标定、无臂长/角度输入，
  * 力矩百分比算不出来；现在打开只会误切。待标定完成后再置 1。 */
@@ -400,10 +404,10 @@ static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B�
 static uint32_t g_boom_sec = 0u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；默认 0，待定） */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
-static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch9） */
-static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch9） */
-static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，假定换算） */
-static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，假定换算） */
+static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
+static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
+static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标定） */
+static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
 static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
@@ -548,15 +552,26 @@ static int can_send(uint16_t id, const uint8_t d[8])
     return 1;
 }
 
-/* ---- P1/P2 压力换算（假定，待台架核对）：原始值→0.01MPa ----
- * 4mA 活零点 raw=819 对应 0；20mA raw=4095 对应 400bar=4000（0.01MPa）。
- * raw<400 判断线（约 <2mA）；低于零点钳 0。 */
-static uint16_t pressure_001mpa(uint16_t raw)
+/* ---- P1/P2 压力换算（2026-12-09 五点标定）：原始值→0.01MPa ----
+ * 分段线性：原始值→电流（0.01mA），再按 4mA=0、20mA=40MPa 换算。
+ * 低于首点钳 0，高于末点钳满量程；raw<=16 判断线（见故障位）。 */
+static uint16_t pressure_001mpa(uint16_t raw, const uint16_t cal_raw[5])
 {
-    if (raw <= P_RAW_ZERO) return 0;
-    uint32_t v = ((uint32_t)(raw - P_RAW_ZERO) * (P_BAR_FULL * 10u)) /
-                 (P_RAW_FULL - P_RAW_ZERO);
-    return (uint16_t)(v > 4000u ? 4000u : v);
+    if (raw <= cal_raw[0]) return 0;
+    uint32_t ma001;
+    if (raw >= cal_raw[4]) {
+        ma001 = kPCalMa001[4];
+    } else {
+        unsigned i = 0;
+        while (raw > cal_raw[i + 1]) i++;
+        ma001 = kPCalMa001[i] +
+                (uint32_t)(raw - cal_raw[i]) *
+                    (kPCalMa001[i + 1] - kPCalMa001[i]) /
+                    (cal_raw[i + 1] - cal_raw[i]);
+    }
+    if (ma001 <= 400u) return 0;
+    uint32_t v = (ma001 - 400u) * P_MPA_FULL_001 / 1600u;
+    return (uint16_t)(v > P_MPA_FULL_001 ? P_MPA_FULL_001 : v);
 }
 
 /* ---- 心跳帧 0x708：[status, com, hw_id]，1000ms 周期，各态都发 ----
@@ -829,8 +844,8 @@ int main(void)
             di_mode_raw = di_read(DI_MODE_SLOT, DI_MODE_CH);
             g_p1_raw = di_read(P1_SLOT, P1_CH);
             g_p2_raw = di_read(P2_SLOT, P2_CH);
-            g_p1_001mpa = pressure_001mpa(g_p1_raw);
-            g_p2_001mpa = pressure_001mpa(g_p2_raw);
+            g_p1_001mpa = pressure_001mpa(g_p1_raw, kP1CalRaw);
+            g_p2_001mpa = pressure_001mpa(g_p2_raw, kP2CalRaw);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
             last_sweep = ms;
@@ -880,8 +895,8 @@ int main(void)
         if (qh_timeout) g_fault |= FLT_QH_TIMEOUT;
         if (host_timeout) g_fault |= FLT_HOST_TIMEOUT;
         if (ms >= 100u) {
-            if (g_p1_raw < P_RAW_OPEN) g_fault |= FLT_P1_OPEN;
-            if (g_p2_raw < P_RAW_OPEN) g_fault |= FLT_P2_OPEN;
+            if (g_p1_raw <= P_RAW_OPEN) g_fault |= FLT_P1_OPEN;
+            if (g_p2_raw <= P_RAW_OPEN) g_fault |= FLT_P2_OPEN;
         }
         /* 0x1F8 IO 状态字节（upload-3 推断位图） */
         g_io_b0 = (uint8_t)(0x80u | (master_on ? 1u : 0u));
