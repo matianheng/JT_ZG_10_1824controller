@@ -109,7 +109,7 @@ int32_t torque_amplitude_cm(int32_t len_cm, int32_t angle_centi_deg,
 int32_t torque_height_cm(int32_t len_cm, int32_t angle_centi_deg,
                          int32_t hinge_h0_cm);
 
-/* 压力 → 吊重：W = (F·l_cyl − M_boom − M_hook) / R，
+/* 压力 → 吊重：W_total = (F·l_cyl − M_boom) / (L·cosθ)（含钩重；R 只查表），
  * F = P1·A1 − P2·A2（P 为 0.01MPa，A 为 mm²，F 单位 N）。
  * M_hook = hook_centi_t 换算；M_boom 由回调给（0.01 t·m）。
  * 标定未填或输入缺失时返回负的 torque_err_t，out 不写。 */

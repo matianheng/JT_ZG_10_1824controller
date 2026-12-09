@@ -183,6 +183,8 @@
  * dl1824.bin（见 build.sh）。仅限台架/实车发动机熄火状态验证。
  */
 #include <stdint.h>
+#include "torque.h"
+#include "rated_jtc12.h"
 
 #define REG32(a) (*(volatile uint32_t *)(a))
 /* GPIO */
@@ -407,6 +409,61 @@ static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不
 static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
 static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
 static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标定） */
+/* ---- 力限算法输入（2026-12-09 接入）：L/θ 按安卓屏帧格式收
+ * 0x198 字节6-7 臂长(0.01m)、0x1A8 字节2-3 角度(0.01°，有符号)。
+ * 台架由上位机按此格式喂帧联调；实车传感器帧定位后改 ID 即可。
+ * 参数暂用 JTC12 参考值（vehicle_params_reference.md），切断关闭。 */
+static int32_t g_len_cm = 0;
+static int32_t g_ang_cdeg = 0;
+static uint32_t g_len_ang_last_ms = 0;
+static torque_out_t g_torque;
+static int g_torque_ok = 0;
+static const torque_cal_t kTorqueCal = {
+    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 11938, /* JTC12 活塞21/杆17cm */
+    .hook_centi_t = 45, .corr_centi_t = 0,
+    .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
+};
+static const torque_rated_table_t kRatedTable = {
+    .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
+    .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
+};
+/* 力臂 l=AB·sin∠ABC：BC 由 C 点坐标推算（假定 C 相对铰点 A：
+ * 前180cm、下80cm，AC=197cm（C/E 推算）；待卷尺实测后改这两个数）。
+ * AB=490cm。定点：坐标 cm，sin 由叉积/边长得。 */
+static int32_t lever_jtc12(int32_t ang_cdeg)
+{
+    /* B 点：A + AB·(cosθ,sinθ)，用 torque 几何函数取 cm 分量 */
+    int32_t bx = torque_amplitude_cm(490, ang_cdeg, 0);
+    int32_t by = torque_height_cm(490, ang_cdeg, 0);
+    int32_t cx = 180, cy = -80;
+    int32_t dx = bx - cx, dy = by - cy;
+    /* BC 长（cm）整数开方 */
+    int64_t bc2 = (int64_t)dx * dx + (int64_t)dy * dy;
+    int32_t bc = 0; while ((int64_t)(bc + 1) * (bc + 1) <= bc2) bc++;
+    if (bc <= 0) return 0;
+    /* l = |AB × AC| / BC（叉积面积法），AB 向量=(bx,by)，AC=(cx,cy) */
+    int64_t cross = (int64_t)bx * cy - (int64_t)by * cx;
+    if (cross < 0) cross = -cross;
+    return (int32_t)(cross * 10 / bc); /* cm→mm */
+}
+/* 臂自重力矩 M_boom=臂重×CG_X·cosθ（0.01t·m）；臂重暂用基本臂
+ * 475.6(0.01t)，CG_X 按五臂表插值（cm）。伸长总重原表空白，近似。 */
+static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
+{
+    static const int32_t cg_len[6] = {880, 1379, 1878, 2378, 2877, 3376};
+    static const int32_t cg_x[6] = {446, 658, 869, 1079, 1290, 1480};
+    int32_t cg = cg_x[5];
+    if (len_cm <= cg_len[0]) cg = cg_x[0];
+    else for (int i = 0; i < 5; i++) {
+        if (len_cm <= cg_len[i + 1]) {
+            cg = cg_x[i] + (cg_x[i + 1] - cg_x[i]) * (len_cm - cg_len[i])
+                 / (cg_len[i + 1] - cg_len[i]);
+            break;
+        }
+    }
+    int32_t cg_horiz_cm = torque_amplitude_cm(cg, ang_cdeg, 0);
+    return (int32_t)(4756LL * cg_horiz_cm / 1000); /* 0.01t × cm /1000 = 0.01t·m */
+}
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
@@ -586,10 +643,20 @@ static void send_heartbeat(uint8_t status)
 static void send_pdos(void)
 {
     uint8_t d[8];
-    /* 0x198 臂长：L1/L2（0.01m），record 11/12 未定，发 0 */
-    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 力限求值（切断关闭，只上报；无 L/θ 或表外时发 0） */
+    g_torque_ok = (g_len_cm > 0 &&
+        torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, &kRatedTable,
+                    (const torque_corr_grid_t *)0,
+                    g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
+                    &g_torque) == TORQUE_OK);
+    /* 0x198 臂长：字节6-7 臂长（0.01m），回显当前输入 */
+    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0;
+    d[6] = (uint8_t)(g_len_cm & 0xFF); d[7] = (uint8_t)((g_len_cm >> 8) & 0xFF);
     (void)can_send(ID_PDO_LEN, d);
-    /* 0x1A8 角度：A1/A2（0.01°），来源未定，发 0 */
+    /* 0x1A8 角度：字节2-3（0.01°），回显当前输入 */
+    d[0] = 0; d[1] = 0;
+    d[2] = (uint8_t)(g_ang_cdeg & 0xFF); d[3] = (uint8_t)((g_ang_cdeg >> 8) & 0xFF);
+    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_ANG, d);
     /* 0x1B8 压力：P1/P2（0.01MPa）；bytes4-7 未识别（基线恒 596/36），发 0 */
     d[0] = (uint8_t)(g_p1_001mpa & 0xFFu); d[1] = (uint8_t)(g_p1_001mpa >> 8);
@@ -600,10 +667,13 @@ static void send_pdos(void)
     d[0] = g_io_b0; d[1] = 0; d[2] = 0x08u; d[3] = 0;
     d[4] = g_io_b4; d[5] = 0; d[6] = 0; d[7] = 0x05u;
     (void)can_send(ID_PDO_IO, d);
-    /* 0x298 吊重：额定/显示/百分比×100/修正前（无力限模型，发 0） */
-    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x298 吊重：额定/实际/百分比×100/修正前（屏帧格式） */
+    if (g_torque_ok) torque_fill_298(d, &g_torque);
+    else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
     (void)can_send(ID_PDO_WGT, d);
-    /* 0x2A8 幅度/高度（0.01m），无臂长/角度，发 0 */
+    /* 0x2A8 幅度/高度（0.01m） */
+    if (g_torque_ok) torque_fill_2a8(d, &g_torque);
+    else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
     (void)can_send(ID_PDO_AMP, d);
     /* 0x2D8 故障位图（自研位定义） */
     d[0] = g_fault; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
@@ -738,6 +808,18 @@ static void can_poll_rx(uint32_t now_ms)
         if (id == ID_NMT) { nmt_handle(d, dlc); continue; }
         if (id == ID_HOST_HB) { g_host_hb_last_ms = now_ms; g_com_ok = 1; continue; }
         if (id == ID_SDO_RX) { sdo_handle(d); continue; }
+        if (id == ID_PDO_LEN && dlc >= 8) {
+            g_len_cm = (int32_t)(d[6] | (d[7] << 8));
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
+        if (id == ID_PDO_ANG && dlc >= 4) {
+            int32_t a = (int32_t)(d[2] | (d[3] << 8));
+            if (a > 32767) a -= 65536;
+            g_ang_cdeg = a;
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
         if (id == ID_QH6546) {
             uint8_t b1 = d[1];  /* v2.12：0x192 正确解码读 d[1]（upload-10 实测：副钩 bit0、主钩 bit1；手册 bit8/bit7 是错的） */
             uint8_t b4 = d[3];  /* byte4（1-based）= data[3] */

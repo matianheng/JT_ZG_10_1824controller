@@ -84,17 +84,21 @@ int torque_weight_centi_t(const torque_cal_t *cal,
     int32_t m_boom = boom_fn(len_cm, angle_centi_deg); /* 臂架自重力矩，0.01 t·m */
     if (m_boom < 0) return TORQUE_ERR_NO_CAL;
 
-    /* 力矩平衡（绕铰点）：F·l_cyl = W·R + M_boom + M_hook
+    /* 力矩平衡（绕臂架铰点 A 取矩）：F·l_cyl = W·(L·cosθ) + M_boom + M_hook
+     * 分母是铰点到吊钩水平距离 L·cosθ，不是回转幅度 R=L·cosθ−F；
+     * R 只用于查额定表（2026-12-09 更正，原草稿混用两参考点）。
      * 单位统一到 0.01 t·m：F(N)·l(mm) = N·mm；1 t·m = 9.8e6 N·mm，
      * 取 g≈9.8，0.01 t·m = 98000 N·mm。W(0.01t)·R(cm) 的力矩：
      * W(t)·R(m) = W(0.01t)/100 × R(cm)/100 t·m，
      * 故 W(0.01t) = 力矩(0.01 t·m) × 10000 / R(cm)。 */
     int64_t moment_c_t_m = (f_n * (int64_t)lever_mm) / 98000; /* 油缸力矩，0.01 t·m
         （1 t·m = 9.8e6 N·mm，0.01 t·m = 98000 N·mm） */
-    /* W = (F·l − M_boom)/R − M_hook（钩重直接扣重量）：
-     * 力矩(0.01 t·m) = W(0.01t) × R(cm) / 100，故 W = 力矩 × 100 / R。 */
-    int64_t w = (moment_c_t_m - (int64_t)m_boom) * 100 / amp_cm
-                - (int64_t)cal->hook_centi_t;
+    /* W_total = (F·l − M_boom)/(L·cosθ)，含钩重；货重由调用方扣钩重。
+     * 力矩(0.01 t·m) = W(0.01t) × 距离(cm) / 100，故 W = 力矩 × 100 / 距离。 */
+    int32_t r_hinge_cm = torque_amplitude_cm(len_cm, angle_centi_deg, 0);
+    if (r_hinge_cm <= 0) return TORQUE_ERR_NO_INPUT;
+    (void)amp_cm; /* 幅度只进查表，不进取矩 */
+    int64_t w = (moment_c_t_m - (int64_t)m_boom) * 100 / r_hinge_cm;
     if (w < 0) w = 0;
     if (w > 100000) w = 100000; /* 钳 1000t 防溢出误值 */
     *weight_centi_t = (int32_t)w;
@@ -162,6 +166,17 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
 {
     if (!table || !table->rated_centi_t || !rated_centi_t)
         return TORQUE_ERR_OUT_OF_RANGE;
+    /* 任一角为 0 = 无工况，拒绝插值（不把空白当低额定） */
+    {
+        int xi = find_bracket(table->len_cm, table->n_len, len_cm);
+        int yi = find_bracket(table->amp_cm, table->n_amp, amp_cm);
+        if (xi < 0 || yi < 0) return TORQUE_ERR_OUT_OF_RANGE;
+        const int32_t *v = table->rated_centi_t;
+        if (v[xi * table->n_amp + yi] <= 0 || v[xi * table->n_amp + yi + 1] <= 0 ||
+            v[(xi + 1) * table->n_amp + yi] <= 0 ||
+            v[(xi + 1) * table->n_amp + yi + 1] <= 0)
+            return TORQUE_ERR_OUT_OF_RANGE;
+    }
     /* 表外不外推：bilinear_centi 返回 -1 即越界 */
     if (bilinear_centi(table->len_cm, table->n_len,
                        table->amp_cm, table->n_amp,
@@ -277,13 +292,13 @@ int main(void)
     /* 压力反推数值验算：P1=10MPa、P2=3MPa、A1=10000mm²、A2=5000mm²、
      * 力臂 1000mm、M_boom=0、钩重 0.45t、R=1162cm：
      * F=(1000×10000−300×5000)/100=85000N；力矩=85000×1000/98000=867；
-     * W=867×100/1162−45=29（0.01t） */
+     * W_total=867×100/1162=74（0.01t，含钩重，θ=15.99° 时 L·cosθ=1162cm） */
     torque_cal_t cal2 = {.cyl_a1_mm2 = 10000, .cyl_a2_mm2 = 5000,
                          .hook_centi_t = 45};
     rc = torque_weight_centi_t(&cal2, test_lever, test_boom,
                                1000, 300, 1209, 1599, 1162, &w);
-    printf("weight rc=%d w=%d expect rc=0 w=29\n", rc, w);
-    if (rc != TORQUE_OK || w != 29) fails++;
+    printf("weight rc=%d w=%d expect rc=0 w=74\n", rc, w);
+    if (rc != TORQUE_OK || w != 74) fails++;
     /* 额定双线性插值：2×2 表，(1000,500)=200、(1000,1000)=100、
      * (1500,500)=300、(1500,1000)=200；中点 (1250,750) 应为 200 */
     {
