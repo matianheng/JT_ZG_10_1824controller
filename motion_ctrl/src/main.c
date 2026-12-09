@@ -469,18 +469,29 @@ static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定�
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
 static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
 
+/* SysTick 1ms 中断节拍（2026-12-09 修慢约两成：旧版主循环每轮只
+   ms+=5，但轮内工作约 1.15ms 没计入，708 实测 1.23s、PDO 120ms，
+   屏看门狗 0.8s 只认 708 会误报总线故障。改为中断真实计时，
+   delay 不再重置 STK_VAL/LOAD。SysTick 在 main 里使能，delay 只在
+   使能后调用。 */
+static volatile uint32_t g_ms_tick = 0;
+void SysTick_Handler(void) { g_ms_tick++; }
 static void delay_ms(uint32_t ms)
 {
-    while (ms--) {
-        STK_VAL = 0;
-        while ((STK_CTRL & (1u << 16)) == 0) { }  /* COUNTFLAG */
-    }
+    uint32_t start = g_ms_tick;
+    while ((g_ms_tick - start) < ms) { }
 }
 static void delay_us(uint32_t us)
 {
-    STK_LOAD = 16u - 1u;  /* 1us @16MHz */
-    while (us--) { STK_VAL = 0; while ((STK_CTRL & (1u << 16)) == 0) { } }
-    STK_LOAD = 16000u - 1u;
+    if (us >= 1000u) { delay_ms(us / 1000u); us %= 1000u; if (us == 0) return; }
+    uint32_t need = us * 16u;             /* 16MHz: 16 cycles/us */
+    uint32_t start = STK_VAL;             /* 15999..0 递减 */
+    for (;;) {
+        uint32_t now = STK_VAL;
+        uint32_t elapsed = (start >= now) ? (start - now)
+                                          : (start + 16000u - now);
+        if (elapsed >= need) break;
+    }
 }
 
 /* 时钟归一化：Bootloader 跳转时可能留下 PLL 高速时钟树（原厂运行频率），
@@ -873,10 +884,12 @@ int main(void)
     clock_force_hsi16();
     RCC_AHB1ENR |= 0x1Fu;  /* GPIOA-E 时钟 */
     RCC_APB2ENR |= (1u << 8) | (1u << 9) | (1u << 10);  /* ADC1/2/3 时钟 */
-    /* SysTick：1ms 节拍基准 */
+    /* SysTick：1ms 节拍基准。先把向量表指到应用基址，bootloader
+       未必替咱们设 VTOR，不设中断会跳进 bootloader 的向量表。 */
+    REG32(0xE000ED08u) = 0x08010000u;  /* SCB->VTOR = 应用基址 */
     STK_LOAD = 16000u - 1u;
     STK_VAL = 0;
-    STK_CTRL = (1u << 2) | 1u;
+    STK_CTRL = (1u << 2) | (1u << 1) | 1u;  /* 处理器时钟 + 中断 + 使能 */
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
        不单配输出，由下面的 all_outputs_low() 循环统一置低 */
@@ -920,6 +933,7 @@ int main(void)
     uint16_t di_mode_raw = 0;
     uint8_t  dump_slot = 0;
     for (;;) {
+        ms = g_ms_tick;                   /* 真实毫秒（SysTick 中断） */
         REG32(0x40003000u) = 0xAAAAu;     /* IWDG 喂狗 */
         can_poll_rx(ms);                  /* 收 NMT/主机心跳/SDO/ID 192（每轮至多 8 帧） */
 
@@ -1062,8 +1076,7 @@ int main(void)
         }
 
         if ((REG32(0x40006418u) & (1u << 2)) != 0) can_init_250k();  /* Bus-Off 自恢复 */
-        delay_ms(5);
-        ms += 5u;
+        delay_ms(5);  /* 节拍由 g_ms_tick 计，轮内工作时间不再丢失 */
     }
     return 0;
 }

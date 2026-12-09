@@ -4,6 +4,7 @@
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
 extern uint32_t _estack;
 int main(void);
+void SysTick_Handler(void);  /* main.c: 1ms 节拍 */
 void Reset_Handler(void)
 {
     uint32_t *src = &_sidata, *dst = &_sdata;
@@ -21,5 +22,5 @@ const uint32_t g_vectors[] = {
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, (uint32_t)Default_Handler,
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, 0, 0, 0, 0,
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, 0,
-    (uint32_t)Default_Handler, (uint32_t)Default_Handler,
+    (uint32_t)Default_Handler, (uint32_t)SysTick_Handler,  /* 向量15 SysTick */
 };
