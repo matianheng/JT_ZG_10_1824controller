@@ -890,6 +890,7 @@ int main(void)
     STK_LOAD = 16000u - 1u;
     STK_VAL = 0;
     STK_CTRL = (1u << 2) | (1u << 1) | 1u;  /* 处理器时钟 + 中断 + 使能 */
+    __asm volatile ("cpsie i");  /* bootloader 可能关中断跳转，旧轮询版不受影响，中断版必须开 */
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
        不单配输出，由下面的 all_outputs_low() 循环统一置低 */
