@@ -471,9 +471,9 @@ static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
-static uint8_t  g_io_b4 = 0x04u;
-static uint8_t  g_io_b2 = 0u;            /* 0x1F8 byte2：bit3=超载解除 */
-static uint8_t  g_force_on = 0;          /* J1-7 强制开关状态 */          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
+static uint8_t  g_io_b4 = 0u;            /* 0x1F8 byte4 DI位：bit0主令 bit1强制 bit2超载解除 bit4模式 */
+static uint8_t  g_io_b2 = 0x08u;         /* 0x1F8 byte2：原厂基线常量（标定报文 81 00 08 00 47 01 00 05） */
+static uint8_t  g_force_on = 0;          /* J1-7 强制开关状态 */
 
 /* 真实毫秒计时（2026-12-09）：旧版主循环每轮只 ms+=5，轮内工作
    约1.15ms没计入，708实测1.23s、PDO 120ms。SysTick中断版台架
@@ -1039,11 +1039,11 @@ int main(void)
             if (g_p1_raw <= P_RAW_OPEN) g_fault |= FLT_P1_OPEN;
             if (g_p2_raw <= P_RAW_OPEN) g_fault |= FLT_P2_OPEN;
         }
+        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
         /* 0x1F8 IO 状态字节（upload-3 推断位图） */
         g_io_b0 = (uint8_t)(0x80u | (master_on ? 1u : 0u));
-        g_io_b4 = (uint8_t)(0x04u | (master_on ? 1u : 0u) | (telesc ? (1u << 4) : 0u));
-        g_io_b2 = (di_ovld_raw > DI_HIGH_RAW) ? 0x08u : 0u; /* byte2 bit3=超载解除，跟J1-8走，不再写死 */
-        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
+        g_io_b4 = (uint8_t)((master_on ? 1u : 0u) | (g_force_on ? (1u << 1) : 0u) | ((di_ovld_raw > DI_HIGH_RAW) ? (1u << 2) : 0u) | (telesc ? (1u << 4) : 0u)); /* byte4 DI位: bit0主令 bit1强制 bit2超载解除 bit4模式(屏源码) */
+        g_io_b2 = 0x08u; /* byte2 不是超载解除位（屏读 byte4 bit2），恢复原厂基线 */
         if (di_ready) {
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
             pin_write(&kValveMaster, master_on);
