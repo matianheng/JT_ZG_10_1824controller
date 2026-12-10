@@ -294,13 +294,15 @@ static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
 #define DI_MASTER_CH    (9)     /* J1-6 主令开关：kChans 索引 9=PC2（ADC2 IN12），通 24V 时 4095、断开时 7；同格 ch1（PA6）同步 3007，可作印证 */
 #define DI_MODE_SLOT    (3)     /* J1-10 变幅/伸缩切换：槽号，2026-11-12 实测（J1-10.asc，24V 持续接约 6~58 秒） */
 #define DI_MODE_CH      (9)     /* J1-10 变幅/伸缩切换：kChans 索引 9=PC2（ADC2 IN12），通 24V 时 4095、断开时 7；同格 ch1（PA6）同步 3008，可作印证；极性待实车核对（DI_MODE_INVERT） */
+#define DI_OVLD_SLOT    (2)     /* J1-8 超载钥匙：2026-12-10 台架定位，通24V时槽2路9=4065 */
+#define DI_OVLD_CH      (9)
 #define DI_MODE_INVERT  0       /* 模式极性：0=J1-10 高为伸缩（文件 03），1=反之 */
 #define DI_HIGH_RAW     2048u   /* DI 判高阈值（半量程暂定；HUNT 实测出真实高/低电平后校准） */
 
 /* 其余开关 DI 格子（未定位，-1；定位方法与 J1-6/J1-10 相同：拨动开关看
  * 0x7A2 哪格跳变。定位前相关逻辑不接线、不驱动） */
-#define DI_FORCE_SLOT   (-1)     /* J1-7 强制开关（解除高度限位/消音） */
-#define DI_FORCE_CH     (-1)
+#define DI_FORCE_SLOT   (4)     /* J1-7 强制开关：2026-12-10 台架定位，通24V时槽4路9=4065 */
+#define DI_FORCE_CH     (9)
 #define DI_OVLKEY_SLOT  (-1)     /* J1-8 超载钥匙（解除超载限制） */
 #define DI_OVLKEY_CH    (-1)
 #define DI_CW_FWD_SLOT  (-1)     /* J1-15 配重前移开关 */
@@ -469,7 +471,9 @@ static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
-static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
+static uint8_t  g_io_b4 = 0x04u;
+static uint8_t  g_io_b2 = 0u;            /* 0x1F8 byte2：bit3=超载解除 */
+static uint8_t  g_force_on = 0;          /* J1-7 强制开关状态 */          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
 
 /* 真实毫秒计时（2026-12-09）：旧版主循环每轮只 ms+=5，轮内工作
    约1.15ms没计入，708实测1.23s、PDO 120ms。SysTick中断版台架
@@ -696,7 +700,7 @@ static void send_pdos(void)
     d[6] = (uint8_t)(g_p2_001mpa & 0xFFu); d[7] = (uint8_t)(g_p2_001mpa >> 8);
     (void)can_send(ID_PDO_PRES, d);
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
-    d[0] = g_io_b0; d[1] = 0; d[2] = 0x08u; d[3] = 0;
+    d[0] = g_io_b0; d[1] = 0; d[2] = g_io_b2; d[3] = 0;
     /* 字节7：屏读 bit2=五节/bit1=六节（2026-12-09 重读）；bit0 基线恒1，保留 */
     d[4] = g_io_b4; d[5] = 0; d[6] = 0;
     d[7] = (uint8_t)(0x01u | (g_boom_sec ? 0x02u : 0x04u));
@@ -964,6 +968,8 @@ int main(void)
     uint8_t  cnt = 0;
     uint16_t di_master_raw = 0;
     uint16_t di_mode_raw = 0;
+    uint16_t di_force_raw = 0;
+    uint16_t di_ovld_raw = 0;
     uint8_t  dump_slot = 0;
     for (;;) {
         ms = ms_now();                    /* 真实毫秒（DWT 轮询） */
@@ -975,6 +981,8 @@ int main(void)
             last_di = ms;
             di_master_raw = di_read(DI_MASTER_SLOT, DI_MASTER_CH);
             di_mode_raw = di_read(DI_MODE_SLOT, DI_MODE_CH);
+            di_force_raw = di_read(DI_FORCE_SLOT, DI_FORCE_CH);
+            di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
             g_p1_raw = di_read(P1_SLOT, P1_CH);
             g_p2_raw = di_read(P2_SLOT, P2_CH);
             g_p1_001mpa = pressure_001mpa(g_p1_raw, kP1CalRaw);
@@ -1034,6 +1042,8 @@ int main(void)
         /* 0x1F8 IO 状态字节（upload-3 推断位图） */
         g_io_b0 = (uint8_t)(0x80u | (master_on ? 1u : 0u));
         g_io_b4 = (uint8_t)(0x04u | (master_on ? 1u : 0u) | (telesc ? (1u << 4) : 0u));
+        g_io_b2 = (di_ovld_raw > DI_HIGH_RAW) ? 0x08u : 0u; /* byte2 bit3=超载解除，跟J1-8走，不再写死 */
+        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
         if (di_ready) {
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
             pin_write(&kValveMaster, master_on);
