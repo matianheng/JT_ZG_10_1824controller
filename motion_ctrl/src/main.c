@@ -415,6 +415,8 @@ static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标�
  * 参数暂用 JTC12 参考值（vehicle_params_reference.md），切断关闭。 */
 static int32_t g_len_cm = 0;
 static int32_t g_ang_cdeg = 0;
+static uint16_t g_len_raw = 0;  /* 拉线盒长度原始值（回显 0x198 bytes0-1，同原厂） */
+static uint16_t g_ang_raw = 0;  /* 拉线盒角度原始值（回显 0x1A8 bytes0-1，同原厂） */
 static uint32_t g_len_ang_last_ms = 0;
 static torque_out_t g_torque;
 static int g_torque_ok = 0;
@@ -675,12 +677,14 @@ static void send_pdos(void)
                     (const torque_corr_grid_t *)0,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
                     &g_torque) == TORQUE_OK);
-    /* 0x198 臂长：字节6-7 臂长（0.01m），回显当前输入 */
-    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0;
-    d[6] = (uint8_t)(g_len_cm & 0xFF); d[7] = (uint8_t)((g_len_cm >> 8) & 0xFF);
+    /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
+    d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
+    d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
+    d[4] = 0; d[5] = 0;
+    d[6] = (uint8_t)(g_len_cm & 0xFF); d[7] = (uint8_t)((g_len_cm >> 8) & 0xFF); /* L2 同填，屏台架已验显示 */
     (void)can_send(ID_PDO_LEN, d);
-    /* 0x1A8 角度：字节2-3（0.01°），回显当前输入 */
-    d[0] = 0; d[1] = 0;
+    /* 0x1A8 角度：bytes0-1 拉线原始值、bytes2-3 角度（0.01°），同原厂实车格式 */
+    d[0] = (uint8_t)(g_ang_raw & 0xFFu); d[1] = (uint8_t)(g_ang_raw >> 8);
     d[2] = (uint8_t)(g_ang_cdeg & 0xFF); d[3] = (uint8_t)((g_ang_cdeg >> 8) & 0xFF);
     d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_ANG, d);
@@ -835,6 +839,17 @@ static void can_poll_rx(uint32_t now_ms)
                         (uint8_t)((rdl >> 16) & 0xFFu), (uint8_t)((rdl >> 24) & 0xFFu),
                         (uint8_t)(rdh & 0xFFu), (uint8_t)((rdh >> 8) & 0xFFu),
                         (uint8_t)((rdh >> 16) & 0xFFu), (uint8_t)((rdh >> 24) & 0xFFu)};
+        /* L50-C2S 拉线盒扩展帧 0x14020010（2026-12-10 旧实车日志拟合）：
+         * B0-B1 长度原始、B2-B3 角度原始（大端）；臂长(cm)=1.2335*原始-365，
+         * 角度(0.01°)=2.961*原始-2055。台架喂 198/1A8 仍保留作替身输入。 */
+        if ((rir & (1u << 2)) && ((rir >> 3) & 0x1FFFFFFFu) == 0x14020010u && dlc >= 4) {
+            g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
+            g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
+            g_len_cm = (int32_t)((12335 * (int32_t)g_len_raw) / 10000 - 365);
+            g_ang_cdeg = (int32_t)((2961 * (int32_t)g_ang_raw) / 1000 - 2055);
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
         if (id == ID_NMT) { nmt_handle(d, dlc); continue; }
         if (id == ID_HOST_HB) { g_host_hb_last_ms = now_ms; g_com_ok = 1; continue; }
         if (id == ID_SDO_RX) { sdo_handle(d); continue; }
