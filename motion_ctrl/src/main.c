@@ -422,7 +422,7 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static const torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .corr_centi_t = -83, /* 2026-12-10 吊载表156组拟合恒定偏置 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 892, .corr_centi_t = -29, /* 2026-12-10 厂家标定20点拟合: 真值=0.892*算值-0.29t */
     .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
 };
 static const torque_rated_table_t kRatedTable = {
@@ -845,8 +845,8 @@ static void can_poll_rx(uint32_t now_ms)
         if ((rir & (1u << 2)) && ((rir >> 3) & 0x1FFFFFFFu) == 0x14020010u && dlc >= 4) {
             g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
             g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
-            g_len_cm = (int32_t)((12335 * (int32_t)g_len_raw) / 10000 - 365);
-            g_ang_cdeg = (int32_t)((2961 * (int32_t)g_ang_raw) / 1000 - 2055);
+            g_len_cm = (int32_t)((12371 * (int32_t)g_len_raw) / 10000 - 355);
+            g_ang_cdeg = (int32_t)((2429 * (int32_t)g_ang_raw) / 1000 - 943 /* 本车角度标定系数，逐车不同 */);
             g_len_ang_last_ms = now_ms;
             continue;
         }

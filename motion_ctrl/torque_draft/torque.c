@@ -147,7 +147,9 @@ int32_t torque_apply_corr(const torque_cal_t *cal,
                           int32_t weight_centi_t,
                           int32_t len_cm, int32_t angle_centi_deg)
 {
-    int32_t w = weight_centi_t + (cal ? cal->corr_centi_t : 0);
+    int32_t w = weight_centi_t;
+    if (cal && cal->k_scale_permille > 0) w = (int32_t)(((int64_t)w * cal->k_scale_permille) / 1000);
+    w += (cal ? cal->corr_centi_t : 0);
     if (!grid || !grid->delta_centi_t || grid->n_ang < 2 || grid->n_len < 2)
         return w;
     /* 网格按臂长行 × 角度列存放（与额定表同一布局）；表外不补，只用常数项 */

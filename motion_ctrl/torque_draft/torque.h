@@ -56,6 +56,7 @@ typedef struct {
     int32_t  hook_centi_t; /* 吊钩+吊具自重 0.01t；245 点实验提示约 45（0.45t），
                               定性待定：空钩悬空屏显≈0.45t 则为零点偏（A），
                               ≈0 则为试验口径漏计钩重（B），见 analysis_round2 */
+    int32_t  k_scale_permille; /* 吊重比例系数千分比，2026-12-10 标定拟合 */
     int32_t  corr_centi_t; /* 实验修正常数项 0.01t：先取 -45（扣掉 +0.45t 系统偏高），
                               待空钩判据定性后改；角度分段修正见 corr_grid */
     int32_t  hinge_d_cm;   /* 回转中心到臂架铰点水平偏距 d（cm），实车量一次写死 */
