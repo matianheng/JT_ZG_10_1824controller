@@ -421,7 +421,7 @@ static uint32_t g_len_ang_last_ms = 0;
 static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static const torque_cal_t kTorqueCal = {
-    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 11938, /* JTC12 活塞21/杆17cm */
+    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
     .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .corr_centi_t = 0,
     .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
 };
@@ -453,7 +453,7 @@ static int32_t lever_jtc12(int32_t ang_cdeg)
 static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
 {
     static const int32_t cg_len[6] = {880, 1379, 1878, 2378, 2877, 3376};
-    static const int32_t cg_x[6] = {446, 658, 869, 1079, 1290, 1480};
+    static const int32_t cg_x[6] = {447, 641, 832, 1020, 1206, 1390}; /* 2026-12-10 结构表五节 CG_X */
     int32_t cg = cg_x[5];
     if (len_cm <= cg_len[0]) cg = cg_x[0];
     else for (int i = 0; i < 5; i++) {
@@ -464,7 +464,7 @@ static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
         }
     }
     int32_t cg_horiz_cm = torque_amplitude_cm(cg, ang_cdeg, 0);
-    return (int32_t)(4756LL * cg_horiz_cm / 1000); /* 0.01t × cm /1000 = 0.01t·m */
+    return (int32_t)(4809LL * cg_horiz_cm / 1000); /* 基本臂重 4.809t，结构表 */ /* 0.01t × cm /1000 = 0.01t·m */
 }
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
