@@ -166,6 +166,11 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
 {
     if (!table || !table->rated_centi_t || !rated_centi_t)
         return TORQUE_ERR_OUT_OF_RANGE;
+    /* 边界钳位：臂长/幅度差几 cm 出表（如 879 vs 表首 880）按边界查，不拒算 */
+    if (len_cm < table->len_cm[0]) len_cm = table->len_cm[0];
+    if (len_cm > table->len_cm[table->n_len - 1]) len_cm = table->len_cm[table->n_len - 1];
+    if (amp_cm < table->amp_cm[0]) amp_cm = table->amp_cm[0];
+    if (amp_cm > table->amp_cm[table->n_amp - 1]) amp_cm = table->amp_cm[table->n_amp - 1];
     /* 任一角为 0 = 无工况，拒绝插值（不把空白当低额定） */
     {
         int xi = find_bracket(table->len_cm, table->n_len, len_cm);

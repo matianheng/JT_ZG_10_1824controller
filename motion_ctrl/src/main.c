@@ -422,7 +422,7 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static const torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .corr_centi_t = 0,
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .corr_centi_t = -83, /* 2026-12-10 吊载表156组拟合恒定偏置 */
     .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
 };
 static const torque_rated_table_t kRatedTable = {
