@@ -21,6 +21,7 @@ set -e
 STEP="${1:-0}"
 case "$STEP" in
     0)  PIN="all_low_baseline" ;;
+    99) PIN="auto_cycle_all_nonvalve" ;;
     23) PIN="PC9"  ;;
     25) PIN="PC14" ;;
     27) PIN="PD2"  ;;

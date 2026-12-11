@@ -337,11 +337,12 @@
 #define DI_PSH_RET_SLOT (-1)     /* J2-12 推杆缩到位 */
 #define DI_PSH_RET_CH   (-1)
 
-/* P1/P2 压力输入格子（原厂固件逆向定案：共用 PC2，P1=槽0、P2=槽6） */
+/* P1/P2 压力输入格子（2026-12-09 台架五点标定定案：P1=槽0路1、P2=槽6路1；
+ * 槽0路9/槽6路9 恒饱和约4067，是旧版读错的格子，勿再用） */
 #define P1_SLOT 0
-#define P1_CH   9
+#define P1_CH   1
 #define P2_SLOT 6
-#define P2_CH   9
+#define P2_CH   1
 
 /* 超载切断：已实现、默认关闭。原因：P1/P2 未标定、无臂长/角度输入，
  * 力矩百分比算不出来；现在打开只会误切。待标定完成后再置 1。 */
@@ -416,8 +417,8 @@ static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B�
 static uint32_t g_boom_sec = 0u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；默认 0，待定） */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
-static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch9） */
-static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch9） */
+static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
+static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
 static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，假定换算） */
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，假定换算） */
 static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
@@ -510,8 +511,9 @@ static void all_outputs_low(void)
 #ifndef TRIAL_STEP
 #define TRIAL_STEP 0
 #endif
-#if TRIAL_STEP < 0 || TRIAL_STEP > 45
-#error "TRIAL_STEP 必须为 0（无试测脚/全低基线）或 1..45 的 kPins 步号"
+static uint8_t g_trial_step = 0;  /* 当前置高步号（0=基线/无试测脚），经 0x7A0 data[4] 报出 */
+#if TRIAL_STEP < 0 || (TRIAL_STEP > 45 && TRIAL_STEP != 99)
+#error "TRIAL_STEP 必须为 0（无试测脚/全低基线）、1..45 的 kPins 步号或 99（自动轮巡全部非阀脚，台架空载专用）"
 #endif
 #if TRIAL_STEP == 11 || TRIAL_STEP == 16 || TRIAL_STEP == 17 || \
     TRIAL_STEP == 18 || TRIAL_STEP == 24 || TRIAL_STEP == 26 || \
@@ -520,7 +522,29 @@ static void all_outputs_low(void)
 #endif
 static void trial_pin_high(void)
 {
-#if TRIAL_STEP >= 1
+#if TRIAL_STEP == 99
+    /* 自动轮巡（2026-12-11 压力使能脚定位）：主循环 5ms 一轮，
+     * 每 2000 轮（10 秒）换一脚；先 10 秒全低基线，再依次置高
+     * 全部非阀步号 1..45（跳过 9 阀），一轮共 37×10=370 秒后循环。
+     * 10 秒窗口长于 0x7A2 矩阵 8 秒全周期，保证每步内槽0/槽6
+     * 至少各报一次，不会漏采。台架输出空载专用，绝不上车：
+     * 轮巡会短时置高推杆脚，线圈必须全拔。判读：0x7A0 data[4]
+     * 报当前步号，0x1B8 bytes0-1/4-5 为 P1/P2 原始值；电阻模拟
+     * 回路下基线原始值饱和偏高（脚顶电源），命中步原始值落回
+     * 中段（回路导通），下一步又回高。 */
+    static const uint8_t kCycle[] = {
+        0,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 19, 20, 21, 22,
+        23, 25, 27, 28, 29, 30, 31, 32, 34, 35, 37, 38, 39, 40, 41, 42,
+        44, 45
+    };
+    static uint32_t calls = 0;
+    uint32_t idx = (calls / 2000u) % (sizeof(kCycle) / sizeof(kCycle[0]));
+    calls++;
+    g_trial_step = kCycle[idx];
+    if (kCycle[idx] >= 1) pin_write(&kPins[kCycle[idx] - 1], 1);
+#elif TRIAL_STEP >= 1
+    g_trial_step = TRIAL_STEP;
     pin_write(&kPins[TRIAL_STEP - 1], 1);
 #endif
 }
@@ -638,10 +662,12 @@ static void send_pdos(void)
     (void)can_send(ID_PDO_LEN, d);
     /* 0x1A8 角度：A1/A2（0.01°），来源未定，发 0 */
     (void)can_send(ID_PDO_ANG, d);
-    /* 0x1B8 压力：P1/P2（0.01MPa）；bytes4-7 未识别（基线恒 596/36），发 0 */
-    d[0] = (uint8_t)(g_p1_001mpa & 0xFFu); d[1] = (uint8_t)(g_p1_001mpa >> 8);
-    d[2] = (uint8_t)(g_p2_001mpa & 0xFFu); d[3] = (uint8_t)(g_p2_001mpa >> 8);
-    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x1B8 压力（与 motion_ctrl 同格式）：bytes0-1=P1原始、2-3=P1换算(0.01MPa)、
+     * bytes4-5=P2原始、6-7=P2换算。轮巡判读只看原始值，换算为旧假定值、忽略。 */
+    d[0] = (uint8_t)(g_p1_raw & 0xFFu); d[1] = (uint8_t)(g_p1_raw >> 8);
+    d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
+    d[4] = (uint8_t)(g_p2_raw & 0xFFu); d[5] = (uint8_t)(g_p2_raw >> 8);
+    d[6] = (uint8_t)(g_p2_001mpa & 0xFFu); d[7] = (uint8_t)(g_p2_001mpa >> 8);
     (void)can_send(ID_PDO_PRES, d);
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
     d[0] = g_io_b0; d[1] = 0; d[2] = 0x08u; d[3] = 0;
@@ -1019,7 +1045,7 @@ int main(void)
             if (di_ready && master_on) b5 |= (1u << 1);
             uint8_t d[8] = { (uint8_t)(ms & 0xFFu), (uint8_t)((ms >> 8) & 0xFFu),
                              (uint8_t)((ms >> 16) & 0xFFu), (uint8_t)((ms >> 24) & 0xFFu),
-                             cnt++, b5,
+                             g_trial_step, b5,
                              (uint8_t)(g_sweep_max & 0xFFu), (uint8_t)((g_sweep_max >> 8) & 0xFFu) };
             (void)can_send(ID_STATUS, d);
         }
