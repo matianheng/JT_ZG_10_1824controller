@@ -422,11 +422,65 @@ static uint16_t g_ang_raw = 0;  /* 拉线盒角度原始值（回显 0x1A8 bytes
 static uint32_t g_len_ang_last_ms = 0;
 static torque_out_t g_torque;
 static int g_torque_ok = 0;
-static const torque_cal_t kTorqueCal = {
+static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
     .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 892, .corr_centi_t = -29, /* 2026-12-10 厂家标定20点拟合: 真值=0.892*算值-0.29t */
     .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
 };
+/* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
+ * 应用区 0x08010000 起约190KB，不冲突；bootloader 区不动）。
+ * SDO 0x1010 "save" 落盘，0x1011 "load" 读回，上电自动读。
+ * 存：车型/臂节/工况/K系数/corr/拉线长度角度系数。校验和不对用默认值。 */
+#define PARAM_FLASH_ADDR 0x080E0000u
+#define PARAM_MAGIC 0x4A544331u /* "JTC1" */
+typedef struct {
+    uint32_t magic; uint32_t vehicle; uint32_t boom_sec; uint32_t duty;
+    int32_t k_scale; int32_t corr;
+    int32_t len_k; int32_t len_c; int32_t ang_k; int32_t ang_c;
+    uint32_t csum;
+} param_t;
+static int32_t g_len_k = 12371, g_len_c = -355;
+static int32_t g_ang_k = 2429, g_ang_c = -943;
+static uint32_t param_csum(const param_t *p) {
+    const uint32_t *w = (const uint32_t *)p; uint32_t s = 0;
+    for (unsigned i = 0; i < (sizeof(param_t) / 4u) - 1u; i++) s += w[i];
+    return s;
+}
+static void param_apply(const param_t *p) {
+    g_vehicle = p->vehicle; g_boom_sec = p->boom_sec; g_duty = p->duty;
+    kTorqueCal.k_scale_permille = p->k_scale; kTorqueCal.corr_centi_t = p->corr;
+    g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
+}
+static void param_load(void) {
+    const param_t *p = (const param_t *)PARAM_FLASH_ADDR;
+    if (p->magic == PARAM_MAGIC && p->csum == param_csum(p)) param_apply(p);
+}
+static int param_save(void) {
+    param_t p; p.magic = PARAM_MAGIC; p.vehicle = g_vehicle; p.boom_sec = g_boom_sec;
+    p.duty = g_duty; p.k_scale = kTorqueCal.k_scale_permille; p.corr = kTorqueCal.corr_centi_t;
+    p.len_k = g_len_k; p.len_c = g_len_c; p.ang_k = g_ang_k; p.ang_c = g_ang_c;
+    p.csum = param_csum(&p);
+    volatile uint32_t *FLASH_KEYR = (volatile uint32_t *)0x40023C04u;
+    volatile uint32_t *FLASH_SR = (volatile uint32_t *)0x40023C0Cu;
+    volatile uint32_t *FLASH_CR = (volatile uint32_t *)0x40023C10u;
+    if (*FLASH_CR & (1u << 31)) { *FLASH_KEYR = 0x45670123u; *FLASH_KEYR = 0xCDEF89ABu; }
+    while (*FLASH_SR & (1u << 16)) { }
+    *FLASH_CR = (1u << 1) | (11u << 3) | (2u << 8); /* SER + 扇区11 + PSIZE x32 */
+    *FLASH_CR |= (1u << 16); /* STRT */
+    while (*FLASH_SR & (1u << 16)) { }
+    *FLASH_CR &= ~(1u << 1);
+    *FLASH_CR |= (1u << 0); /* PG */
+    const uint32_t *src = (const uint32_t *)&p;
+    volatile uint32_t *dst = (volatile uint32_t *)PARAM_FLASH_ADDR;
+    for (unsigned i = 0; i < sizeof(param_t) / 4u; i++) {
+        dst[i] = src[i];
+        while (*FLASH_SR & (1u << 16)) { }
+    }
+    *FLASH_CR &= ~(1u << 0);
+    *FLASH_CR |= (1u << 31); /* LOCK */
+    const param_t *q = (const param_t *)PARAM_FLASH_ADDR;
+    return (q->magic == PARAM_MAGIC && q->csum == param_csum(q)) ? 1 : 0;
+}
 static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
     .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
@@ -784,15 +838,16 @@ static void sdo_handle(const uint8_t d[8])
     if (cmd == 0x2Fu || cmd == 0x2Bu || cmd == 0x2Au || cmd == 0x23u) {  /* 写 */
         /* 0x1010 存参 / 0x1011 恢复：只认 "save"/"load"，应答但不落盘 */
         if (idx == 0x1010u && sub == 0) {
-            if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e')
-                sdo_reply(0x60u, idx, sub, v);
+            if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e') {
+                if (param_save()) sdo_reply(0x60u, idx, sub, v);
+                else sdo_abort(idx, sub, SDO_ABORT_CMD);
+            }
             else sdo_abort(idx, sub, SDO_ABORT_CMD);
             return;
         }
         if (idx == 0x1011u && sub == 0) {
             if (d[4] == 'l' && d[5] == 'o' && d[6] == 'a' && d[7] == 'd') {
-                g_pdo_period = PDO_PERIOD_DEFAULT; g_duty = 0x20u; g_struct = 0u;
-                g_vehicle = 0x22u; g_boom_sec = 0u;
+                param_load();
                 sdo_reply(0x60u, idx, sub, v);
             } else sdo_abort(idx, sub, SDO_ABORT_CMD);
             return;
@@ -849,8 +904,8 @@ static void can_poll_rx(uint32_t now_ms)
         if ((rir & (1u << 2)) && ((rir >> 3) & 0x1FFFFFFFu) == 0x14020010u && dlc >= 4) {
             g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
             g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
-            g_len_cm = (int32_t)((12371 * (int32_t)g_len_raw) / 10000 - 355);
-            g_ang_cdeg = (int32_t)((2429 * (int32_t)g_ang_raw) / 1000 - 943 /* 本车角度标定系数，逐车不同 */);
+            g_len_cm = (int32_t)((g_len_k * (int32_t)g_len_raw) / 10000 + g_len_c);
+            g_ang_cdeg = (int32_t)((g_ang_k * (int32_t)g_ang_raw) / 1000 + g_ang_c); /* 角度系数逐车标定，存Flash */
             g_len_ang_last_ms = now_ms;
             continue;
         }
@@ -873,8 +928,10 @@ static void can_poll_rx(uint32_t now_ms)
             uint8_t b1 = d[1];  /* v2.12：0x192 正确解码读 d[1]（upload-10 实测：副钩 bit0、主钩 bit1；手册 bit8/bit7 是错的） */
             uint8_t b4 = d[3];  /* byte4（1-based）= data[3] */
             /* 厂家资料 1-based 记位：bit8=0x80、bit7=0x40；待实车核对 */
-            g_over_hoist_aux  = (b1 & 0x01) != 0;  /* v2.12：d[1] bit0 = 副钩过卷 */
-            g_over_hoist_main = (b1 & 0x02) != 0;  /* v2.12：d[1] bit1 = 主钩过卷 */
+            /* 2026-12-11 实车：正常态 b1=0x03（原厂报文同），0x01=副钩过卷、
+             * 0x02=主钩过卷（upload-10），0x00=正常（旧车）。0x03 不能按双位解。 */
+            g_over_hoist_aux  = (b1 == 0x01);
+            g_over_hoist_main = (b1 == 0x02);
             g_proximity       = (b4 & (1u << 7)) != 0;  /* byte4 bit8 接近开关 */
             g_qh6546_last_ms  = now_ms;
         }
@@ -954,6 +1011,7 @@ int main(void)
     }
     adc_init();
     can_init_250k();
+    param_load(); /* 上电读回标定/车型参数，无效则用默认值 */
 
     /* DI 是否已确认：两个通道的 slot 与 ch 全部填入才算确认 */
     const int di_ready = (DI_MASTER_SLOT >= 0) && (DI_MASTER_CH >= 0) &&
