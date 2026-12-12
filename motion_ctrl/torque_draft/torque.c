@@ -99,7 +99,7 @@ int torque_weight_centi_t(const torque_cal_t *cal,
     if (r_hinge_cm <= 0) return TORQUE_ERR_NO_INPUT;
     (void)amp_cm; /* 幅度只进查表，不进取矩 */
     int64_t w = (moment_c_t_m - (int64_t)m_boom) * 100 / r_hinge_cm;
-    if (w < 0) w = 0;
+    if (w < -100000) w = -100000; /* 原始重量允许为负(长臂空载臂重力矩占优), 钳负会吃掉灵敏度 */
     if (w > 100000) w = 100000; /* 钳 1000t 防溢出误值 */
     *weight_centi_t = (int32_t)w;
     return TORQUE_OK;
