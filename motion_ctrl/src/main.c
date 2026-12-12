@@ -284,6 +284,12 @@
 static const uint16_t kP1CalRaw[5] = {37u, 1201u, 1798u, 2085u, 2279u};
 static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
 static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
+/* 原厂配对修正（2026-12-12 同姿态 8.8m/36deg 空钩）：原厂 P1 3.4MPa/P2 0.6MPa，
+ * 咱换算 P1 2.1MPa/P2 1.5MPa。先按单点比例修正，下午第二组配对后 refit。 */
+#define P1_FACTORY_SCALE_NUM 340u
+#define P1_FACTORY_SCALE_DEN 210u
+#define P2_FACTORY_SCALE_NUM 60u
+#define P2_FACTORY_SCALE_DEN 150u
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -1045,8 +1051,8 @@ int main(void)
             di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
             g_p1_raw = di_read(P1_SLOT, P1_CH);
             g_p2_raw = di_read(P2_SLOT, P2_CH);
-            g_p1_001mpa = pressure_001mpa(g_p1_raw, kP1CalRaw);
-            g_p2_001mpa = pressure_001mpa(g_p2_raw, kP2CalRaw);
+            g_p1_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * P1_FACTORY_SCALE_NUM / P1_FACTORY_SCALE_DEN);
+            g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
             last_sweep = ms;
