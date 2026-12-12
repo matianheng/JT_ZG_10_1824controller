@@ -340,6 +340,7 @@ static const Pin kValveWinchMainUp = {GPIOB_BASE, 11};  /* J1-22 主卷起 步17
 static const Pin kValveWinchMainDn = {GPIOB_BASE, 10};  /* J1-23 主卷落 步16 PB10（v2.5 接回，量电压确认） */
 static const Pin kValveWinchAuxUp = {GPIOB_BASE, 5};  /* J2-4 副卷起 步11 PB5（v2.8 按 kPins 表重数：步10=PB4、步11=PB5；v2.7 的 PB9=步15、v2.6 的 PB15=步19，作废） */
 static const Pin kValveWinchAuxDn = {GPIOD_BASE, 10}; /* J2-5 副卷落 步33 PD10（v2.8 按 kPins 表重数：步32=PD7、步33=PD10；v2.7 的 PD7=步32 为延迟修正候选、v2.6 的 PD11=步34，作废） */
+static const Pin kPressureEnable = {GPIOB_BASE, 9}; /* 步15 PB9：压力采样使能，2026-12-12 台架轮巡命中（P1 AD 2946->496），必须常高 */
 
 /* ================= 屏蔽：推杆输出 J2-17/J2-18（2026-11-16） =================
  * 事故：实车刷入 diag_e1（前半 22 脚置高）后，次日 6 节臂推杆
@@ -1104,6 +1105,7 @@ int main(void)
         g_io_b2 = 0x08u; /* byte2 不是超载解除位（屏读 byte4 bit2），恢复原厂基线 */
         if (di_ready) {
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
+            pin_write(&kPressureEnable, 1); /* PB9 压力采样使能常高 */
             pin_write(&kValveMaster, master_on);
             pin_write(&kValveLuffUp, !telesc);
             pin_write(&kValveLuffDn, !telesc && !cut_dn);
@@ -1116,6 +1118,7 @@ int main(void)
         } else {
             /* DI-HUNT 模式：已确认阀强制全关断 */
             all_outputs_low();  /* v2.1：其余脚也全低 */
+            pin_write(&kPressureEnable, 1); /* PB9 压力采样使能常高 */
             pin_write(&kValveMaster, 0);
             pin_write(&kValveLuffUp, 0);
             pin_write(&kValveLuffDn, 0);
