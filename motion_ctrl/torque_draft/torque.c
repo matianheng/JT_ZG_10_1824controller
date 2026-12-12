@@ -162,35 +162,116 @@ int32_t torque_apply_corr(const torque_cal_t *cal,
     return w;
 }
 
+/* 某一臂长行内有效额定（非 0）的幅度范围；无有效值返回 -1 */
+static int rated_row_range(const torque_rated_table_t *table, int row,
+                           int32_t *amp_min, int32_t *amp_max)
+{
+    int first = -1, last = -1;
+    for (int j = 0; j < table->n_amp; j++) {
+        if (table->rated_centi_t[row * table->n_amp + j] > 0) {
+            if (first < 0) first = j;
+            last = j;
+        }
+    }
+    if (first < 0) return -1;
+    *amp_min = table->amp_cm[first];
+    *amp_max = table->amp_cm[last];
+    return 0;
+}
+
+/* 某一臂长行内按幅度插值；幅度超出该行有效范围时钳到行端值。
+ * 只供相邻两行一侧空白时的保守回退（见 torque_rated_centi_t）。 */
+static int32_t rated_row_interp_clamped(const torque_rated_table_t *table,
+                                        int row, int32_t amp_cm)
+{
+    int32_t amp_min = 0, amp_max = 0;
+    if (rated_row_range(table, row, &amp_min, &amp_max) != 0) return -1;
+    if (amp_cm < amp_min) amp_cm = amp_min;
+    if (amp_cm > amp_max) amp_cm = amp_max;
+    const int32_t *v = &table->rated_centi_t[row * table->n_amp];
+    for (int j = 0; j + 1 < table->n_amp; j++) {
+        if (v[j] <= 0 || v[j + 1] <= 0) continue;
+        if (amp_cm < table->amp_cm[j] || amp_cm > table->amp_cm[j + 1])
+            continue;
+        int32_t y0 = table->amp_cm[j], y1 = table->amp_cm[j + 1];
+        if (y1 == y0) return v[j];
+        return v[j] + (int32_t)((int64_t)(v[j + 1] - v[j]) *
+                                (amp_cm - y0) / (y1 - y0));
+    }
+    return -1;
+}
+
 int torque_rated_centi_t(const torque_rated_table_t *table,
                          int32_t len_cm, int32_t amp_cm,
                          int32_t *rated_centi_t)
 {
     if (!table || !table->rated_centi_t || !rated_centi_t)
         return TORQUE_ERR_OUT_OF_RANGE;
-    /* 边界钳位：臂长/幅度差几 cm 出表（如 879 vs 表首 880）按边界查，不拒算 */
+    /* 臂长差几 cm 出表（如 879 vs 表首 880）按边界查；幅度小于表首
+     * （高角度小幅度）按表首查。幅度大于表尾是真越界，拒绝。 */
     if (len_cm < table->len_cm[0]) len_cm = table->len_cm[0];
     if (len_cm > table->len_cm[table->n_len - 1]) len_cm = table->len_cm[table->n_len - 1];
     if (amp_cm < table->amp_cm[0]) amp_cm = table->amp_cm[0];
-    if (amp_cm > table->amp_cm[table->n_amp - 1]) amp_cm = table->amp_cm[table->n_amp - 1];
-    /* 任一角为 0 = 无工况，拒绝插值（不把空白当低额定） */
-    {
-        int xi = find_bracket(table->len_cm, table->n_len, len_cm);
-        int yi = find_bracket(table->amp_cm, table->n_amp, amp_cm);
-        if (xi < 0 || yi < 0) return TORQUE_ERR_OUT_OF_RANGE;
-        const int32_t *v = table->rated_centi_t;
-        if (v[xi * table->n_amp + yi] <= 0 || v[xi * table->n_amp + yi + 1] <= 0 ||
-            v[(xi + 1) * table->n_amp + yi] <= 0 ||
-            v[(xi + 1) * table->n_amp + yi + 1] <= 0)
-            return TORQUE_ERR_OUT_OF_RANGE;
-    }
-    /* 表外不外推：bilinear_centi 返回 -1 即越界 */
-    if (bilinear_centi(table->len_cm, table->n_len,
-                       table->amp_cm, table->n_amp,
-                       table->rated_centi_t,
-                       len_cm, amp_cm, rated_centi_t) != 0)
+    if (amp_cm > table->amp_cm[table->n_amp - 1])
         return TORQUE_ERR_OUT_OF_RANGE;
-    return TORQUE_OK;
+
+    /* 臂长正好落在某一行：只用该行，幅度超出该行有效范围即无工况 */
+    for (int i = 0; i < table->n_len; i++) {
+        if (len_cm == table->len_cm[i]) {
+            int32_t amp_min = 0, amp_max = 0;
+            if (rated_row_range(table, i, &amp_min, &amp_max) != 0 ||
+                amp_cm < amp_min || amp_cm > amp_max)
+                return TORQUE_ERR_OUT_OF_RANGE;
+            int32_t v = rated_row_interp_clamped(table, i, amp_cm);
+            if (v <= 0) return TORQUE_ERR_OUT_OF_RANGE;
+            *rated_centi_t = v;
+            return TORQUE_OK;
+        }
+    }
+
+    int xi = find_bracket(table->len_cm, table->n_len, len_cm);
+    int yi = find_bracket(table->amp_cm, table->n_amp, amp_cm);
+    if (xi < 0 || yi < 0) return TORQUE_ERR_OUT_OF_RANGE;
+    const int32_t *v = table->rated_centi_t;
+    if (v[xi * table->n_amp + yi] > 0 && v[xi * table->n_amp + yi + 1] > 0 &&
+        v[(xi + 1) * table->n_amp + yi] > 0 &&
+        v[(xi + 1) * table->n_amp + yi + 1] > 0) {
+        if (bilinear_centi(table->len_cm, table->n_len,
+                           table->amp_cm, table->n_amp,
+                           table->rated_centi_t,
+                           len_cm, amp_cm, rated_centi_t) != 0)
+            return TORQUE_ERR_OUT_OF_RANGE;
+        return TORQUE_OK;
+    }
+
+    /* 相邻两行一侧空白：性能表只给离散臂长行，短行最大幅度小、长行
+     * 最小幅度大，中间臂长在空白侧本有工况（2026-12-12 实车：38.9°
+     * 伸过约 10.3m、幅度过 6.5m 后额定变 0，就是 8.8m 行 7m 列空白
+     * 把整个插值拒了）。回退分两侧：幅度超短行上限（低角度侧）取
+     * 两行钳幅插值的较小者，即长行值，偏保守；幅度低于长行下限
+     * （高角度侧）按臂长比例在两行钳幅值间插值，避免跨行时额定
+     * 跳变。幅度两行都不覆盖才是真无工况，拒绝。 */
+    {
+        int32_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+        if (rated_row_range(table, xi, &lo0, &hi0) != 0 ||
+            rated_row_range(table, xi + 1, &lo1, &hi1) != 0)
+            return TORQUE_ERR_OUT_OF_RANGE;
+        int in0 = (amp_cm >= lo0 && amp_cm <= hi0);
+        int in1 = (amp_cm >= lo1 && amp_cm <= hi1);
+        if (!in0 && !in1) return TORQUE_ERR_OUT_OF_RANGE;
+        int32_t r0 = rated_row_interp_clamped(table, xi, amp_cm);
+        int32_t r1 = rated_row_interp_clamped(table, xi + 1, amp_cm);
+        if (r0 <= 0 || r1 <= 0) return TORQUE_ERR_OUT_OF_RANGE;
+        if (amp_cm > hi0) {
+            *rated_centi_t = r0 < r1 ? r0 : r1;
+        } else {
+            int32_t l0 = table->len_cm[xi], l1 = table->len_cm[xi + 1];
+            *rated_centi_t = (l1 == l0) ? r0
+                : r0 + (int32_t)((int64_t)(r1 - r0) *
+                                 (len_cm - l0) / (l1 - l0));
+        }
+        return TORQUE_OK;
+    }
 }
 
 uint32_t torque_pct_x100(int32_t weight_centi_t, int32_t rated_centi_t)
@@ -224,6 +305,7 @@ int torque_eval(const torque_cal_t *cal,
     out->weight_centi_t = 0;
     out->weight_corr_centi_t = 0;
     out->rated_centi_t = 0;
+    out->rated_valid = 0;
     out->pct_x100 = 0;
     out->level = TORQUE_LVL_NORMAL;
 
@@ -235,11 +317,17 @@ int torque_eval(const torque_cal_t *cal,
     out->weight_corr_centi_t = torque_apply_corr(cal, grid,
                                                 out->weight_centi_t,
                                                 len_cm, angle_centi_deg);
-    if (!table) return TORQUE_ERR_OUT_OF_RANGE;
-    rc = torque_rated_centi_t(table, len_cm, out->amp_cm, &out->rated_centi_t);
-    if (rc != TORQUE_OK) return rc;
-    out->pct_x100 = torque_pct_x100(out->weight_corr_centi_t,
-                                   out->rated_centi_t);
+    /* 额定查不到（真无工况）只让额定/百分比无效，实际重量与幅度/
+     * 高度照常上报，不再整屏变 0（2026-12-12 实车伸臂变 0 教训）。
+     * 注意：开超载切断前必须把 rated_valid=0 当故障处理，不能按
+     * pct=0 放行危险动作。 */
+    if (table &&
+        torque_rated_centi_t(table, len_cm, out->amp_cm,
+                             &out->rated_centi_t) == TORQUE_OK) {
+        out->rated_valid = 1;
+        out->pct_x100 = torque_pct_x100(out->weight_corr_centi_t,
+                                       out->rated_centi_t);
+    }
     out->level = torque_level(out->pct_x100);
     return TORQUE_OK;
 }

@@ -99,7 +99,8 @@ typedef struct {
     int32_t height_cm;     /* 吊钩高度 H（cm） */
     int32_t weight_centi_t;/* 修正前实际吊重 W（0.01t，含钩重） */
     int32_t weight_corr_centi_t; /* 修正后显示吊重（0.01t） */
-    int32_t rated_centi_t; /* 当前姿态额定吊重（0.01t） */
+    int32_t rated_centi_t; /* 当前姿态额定吊重（0.01t），rated_valid=0 时无效 */
+    uint8_t rated_valid;   /* 额定查表是否成功；0 时 pct_x100 恒 0 */
     uint32_t pct_x100;     /* 力矩百分比 ×100（= W/W_rated × 10000） */
     torque_level_t level;
 } torque_out_t;
