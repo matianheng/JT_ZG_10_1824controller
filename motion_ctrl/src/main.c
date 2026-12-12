@@ -433,7 +433,7 @@ static int g_torque_ok = 0;
 static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
     .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 892, .corr_centi_t = -29, /* 2026-12-10 厂家标定20点拟合: 真值=0.892*算值-0.29t */
-    .hinge_d_cm = -150, .hinge_h0_cm = 0, .cut_enable = 0,
+    .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
 };
 /* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
  * 应用区 0x08010000 起约190KB，不冲突；bootloader 区不动）。
@@ -489,6 +489,29 @@ static int param_save(void) {
     const param_t *q = (const param_t *)PARAM_FLASH_ADDR;
     return (q->magic == PARAM_MAGIC && q->csum == param_csum(q)) ? 1 : 0;
 }
+
+/* 空载修正面 ΔW(L,θ)（2026-12-12 厂家采集19点+本车空钩报文拟合）：
+ * 现物理模型残差随 tanθ 放大（分母 L·cosθ 缩小、力臂不衰减），
+ * ΔW=1.475+0.686tanθ-0.043tan²θ-3.117/L-14.203tanθ/L-5.283L/100 (t)
+ * 采样成网格，空载目标恒定0.2t（含钩；厂家载重0.00t为货重口径）。
+ * 拟合 RMSE 0.097t、最大0.23t。吊重灵敏度仍由物理模型+K决定，待砝码验。 */
+static const int32_t kCorrAng[10] = {0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 7500, 8000};
+static const int32_t kCorrLen[9] = {880, 1000, 1200, 1510, 1800, 2338, 2816, 3312, 3862};
+static const int32_t kCorrDelta[90] = {
+    66, 49, 31, 11, -15, -51, -108, -221, -340, -597,
+    63, 50, 36, 20, -1, -30, -76, -170, -270, -490,
+    58, 49, 39, 28, 13, -7, -41, -111, -187, -361,
+    47, 42, 37, 31, 23, 11, -10, -55, -107, -234,
+    35, 33, 31, 28, 23, 17, 5, -25, -63, -160,
+    11, 12, 13, 14, 14, 14, 12, 0, -19, -81,
+    -12, -9, -6, -3, 0, 3, 6, 6, -4, -46,
+    -37, -33, -28, -23, -18, -12, -5, 2, 0, -28,
+    -65, -59, -54, -48, -41, -33, -22, -9, -5, -21,
+};
+static const torque_corr_grid_t kCorrGrid = {
+    .angle_centi_deg = kCorrAng, .len_cm = kCorrLen,
+    .delta_centi_t = kCorrDelta, .n_ang = 10, .n_len = 9,
+};
 static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
     .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
@@ -738,9 +761,11 @@ static void send_pdos(void)
 {
     uint8_t d[8];
     /* 力限求值（切断关闭，只上报；无 L/θ 或表外时发 0） */
+    /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
+    kTorqueCal.hinge_d_cm = -214 + (int32_t)((int64_t)g_len_cm * 61 / 10000);
     g_torque_ok = (g_len_cm > 0 &&
         torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, &kRatedTable,
-                    (const torque_corr_grid_t *)0,
+                    &kCorrGrid,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
                     &g_torque) == TORQUE_OK);
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */

@@ -69,7 +69,7 @@ int torque_weight_centi_t(const torque_cal_t *cal,
 {
     if (!cal || !weight_centi_t) return TORQUE_ERR_NO_INPUT;
     if (p1_001mpa == 0 && p2_001mpa == 0) return TORQUE_ERR_NO_INPUT;
-    if (len_cm <= 0 || amp_cm <= 0) return TORQUE_ERR_NO_INPUT;
+    if (len_cm <= 0) return TORQUE_ERR_NO_INPUT; /* amp 可<=0（高角度小幅度），只进查表不进取矩 */
     /* 标定未填：油缸面积任一为 0 即拒绝，绝不编数 */
     if (cal->cyl_a1_mm2 == 0 || cal->cyl_a2_mm2 == 0)
         return TORQUE_ERR_NO_CAL;
@@ -154,6 +154,12 @@ int32_t torque_apply_corr(const torque_cal_t *cal,
         return w;
     /* 网格按臂长行 × 角度列存放（与额定表同一布局）；表外不补，只用常数项 */
     int32_t v = 0;
+    /* 表外钳到网格边界取修正，不突然无修正（高角度修正量大） */
+    if (len_cm < grid->len_cm[0]) len_cm = grid->len_cm[0];
+    if (len_cm > grid->len_cm[grid->n_len - 1]) len_cm = grid->len_cm[grid->n_len - 1];
+    if (angle_centi_deg < grid->angle_centi_deg[0]) angle_centi_deg = grid->angle_centi_deg[0];
+    if (angle_centi_deg > grid->angle_centi_deg[grid->n_ang - 1])
+        angle_centi_deg = grid->angle_centi_deg[grid->n_ang - 1];
     if (bilinear_centi(grid->len_cm, grid->n_len,
                        grid->angle_centi_deg, grid->n_ang,
                        grid->delta_centi_t,
@@ -299,7 +305,10 @@ int torque_eval(const torque_cal_t *cal,
                 torque_out_t *out)
 {
     if (!cal || !out) return TORQUE_ERR_NO_INPUT;
-    if (len_cm <= 0 || angle_centi_deg < 0) return TORQUE_ERR_NO_INPUT;
+    if (len_cm <= 0) return TORQUE_ERR_NO_INPUT;
+    /* 负角度（-1.2° 实车）/超90°钳到边界算，不整帧清零 */
+    if (angle_centi_deg < 0) angle_centi_deg = 0;
+    if (angle_centi_deg > 8500) angle_centi_deg = 8500;
     out->amp_cm = torque_amplitude_cm(len_cm, angle_centi_deg, cal->hinge_d_cm);
     out->height_cm = torque_height_cm(len_cm, angle_centi_deg, cal->hinge_h0_cm);
     out->weight_centi_t = 0;
