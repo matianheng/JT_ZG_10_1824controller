@@ -259,6 +259,7 @@
 #define ID_PDO_WGT     0x298u    /* 吊重 0x290+nodeID（0.01t / 百分比×100） */
 #define ID_PDO_AMP     0x2A8u    /* 幅度高度 0x2A0+nodeID（0.01m） */
 #define ID_PDO_FLT     0x2D8u    /* 故障位图 0x2D0+nodeID（自研位定义，见下） */
+#define ID_PDO_SEC     0x2F8u    /* 臂节到位状态 0x2F0+nodeID（原厂: CF=到位, 3F=切换中） */
 #define HOST_HB_TIMEOUT_MS 8000u /* 8 秒无主机心跳判通信故障（手册），只报警不锁阀 */
 #define PDO_PERIOD_DEFAULT 10u   /* 0x2002 默认值 10（×10ms = 100ms） */
 
@@ -413,7 +414,7 @@ static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 
 static uint32_t g_duty = 0x20u;           /* SDO 0x2010 工况（upload-3 实测屏读回值 0x20） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
 static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B；本车 JTC10H6B-1JC 实测为 0x22） */
-static uint32_t g_boom_sec = 0u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；默认 0，待定） */
+static uint32_t g_boom_sec = 1u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；本车当前六节，推杆到位DI定位前默认六节） */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
 static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
@@ -455,7 +456,9 @@ static uint32_t param_csum(const param_t *p) {
     return s;
 }
 static void param_apply(const param_t *p) {
-    g_vehicle = p->vehicle; g_boom_sec = p->boom_sec; g_duty = p->duty;
+    g_vehicle = p->vehicle; g_duty = p->duty;
+    /* 臂节不从旧参数恢复: 推杆到位DI未定位前, 本车按当前六节上报;
+       旧存档boom_sec=0会让屏一直收到五节标志。 */
     /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
 }
@@ -764,7 +767,10 @@ static uint16_t pressure_001mpa(uint16_t raw, const uint16_t cal_raw[5])
  * INIT 态只发一次 [0x00]，STOP 态只发一次 [0x04]（手册：回复一次后总线关闭）。 */
 static void send_heartbeat(uint8_t status)
 {
-    uint8_t d[8] = {status, g_com_ok ? 1u : 0u, 0x03u, 0, 0, 0, 0, 0};
+    /* 屏把byte1当busData, 为0判总线通讯故障; 实车屏不发0x718,
+       原厂操作态发05 01 03, 故操作态byte1恒1。 */
+    uint8_t d[8] = {status, (status == NMT_OPER || g_com_ok) ? 1u : 0u,
+                    0x03u, 0, 0, 0, 0, 0};
     (void)can_send(ID_NODE_HB, d);
 }
 
@@ -815,6 +821,10 @@ static void send_pdos(void)
     /* 0x2D8 故障位图（自研位定义） */
     d[0] = g_fault; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_FLT, d);
+    /* 0x2F8 臂节到位状态: 原厂到位CF/切换中3F。推杆屏蔽且到位DI未定位,
+       当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
+    d[0] = 0xCFu; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    (void)can_send(ID_PDO_SEC, d);
 }
 
 /* ---- SDO 服务（厂家方言：读命令 0x43，回 0x60；写命令 0x2F/0x2B/0x2A/
