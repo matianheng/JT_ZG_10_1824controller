@@ -797,7 +797,7 @@ static void send_pdos(void)
     /* 0x1A8 角度：bytes0-1 拉线原始值、bytes2-3 角度（0.01°），同原厂实车格式 */
     d[0] = (uint8_t)(g_ang_raw & 0xFFu); d[1] = (uint8_t)(g_ang_raw >> 8);
     d[2] = (uint8_t)(g_ang_cdeg & 0xFF); d[3] = (uint8_t)((g_ang_cdeg >> 8) & 0xFF);
-    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    d[4] = 0; d[5] = 0; d[6] = 0x7Fu; d[7] = 0xF7u; /* 原厂尾字节恒7F F7 */
     (void)can_send(ID_PDO_ANG, d);
     /* 0x1B8 压力（屏格式，2026-12-09 重读核对）：字节0-1=P1 原始、
      * 2-3=P1 MPa×100、4-5=P2 原始、6-7=P2 MPa×100，小端 */
@@ -819,6 +819,7 @@ static void send_pdos(void)
     /* 0x2A8 幅度/高度（0.01m） */
     if (g_torque_ok) torque_fill_2a8(d, &g_torque);
     else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
+    d[4] = 0x9Cu; d[5] = 0x63u; d[6] = 0; d[7] = 0; /* 原厂尾字节恒9C 63 00 00 */
     (void)can_send(ID_PDO_AMP, d);
     /* 0x2D8 故障位图（屏位定义） */
     d[0] = g_fault; d[1] = 0; d[2] = g_fault_b2; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
@@ -827,6 +828,24 @@ static void send_pdos(void)
        当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
     d[0] = 0xCFu; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_SEC, d);
+    /* 原厂其余周期帧（56switch.asc实测）: 屏可能以帧齐全判控制器在线/车型UI。
+       188/398/498/3B8/4B8/4D8/388/488/3A8/4A8/4C8恒01 00...;
+       1C8/1D8风速类00 00 00 00 07 00 01 00; 2B8/2C8燃油温度00 00 00 00 00 63 00 00。 */
+    {
+        static const uint16_t kFactoryIds[] = {
+            0x188u, 0x398u, 0x498u, 0x3B8u, 0x4B8u, 0x4D8u,
+            0x388u, 0x488u, 0x3A8u, 0x4A8u, 0x4C8u
+        };
+        uint8_t e[8] = {1u, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < sizeof(kFactoryIds) / sizeof(kFactoryIds[0]); i++)
+            (void)can_send(kFactoryIds[i], e);
+        e[0] = 0; e[4] = 7u; e[6] = 1u;
+        (void)can_send(0x1C8u, e);
+        (void)can_send(0x1D8u, e);
+        e[4] = 0; e[5] = 0x63u; e[6] = 0;
+        (void)can_send(0x2B8u, e);
+        (void)can_send(0x2C8u, e);
+    }
 }
 
 /* ---- SDO 服务（厂家方言：读命令 0x43，回 0x60；写命令 0x2F/0x2B/0x2A/
