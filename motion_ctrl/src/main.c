@@ -316,10 +316,10 @@ static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
 #define DI_CW_FWD_CH    (-1)
 #define DI_CW_BWD_SLOT  (-1)     /* J1-14 配重后移开关 */
 #define DI_CW_BWD_CH    (-1)
-#define DI_PSH_EXT_SLOT (-1)     /* J2-13 推杆伸到位 */
-#define DI_PSH_EXT_CH   (-1)
-#define DI_PSH_RET_SLOT (-1)     /* J2-12 推杆缩到位 */
-#define DI_PSH_RET_CH   (-1)
+#define DI_PSH_EXT_SLOT (1)      /* J2-13 推杆伸到位=六节: 2026-12-14矩阵对比, 六节槽1路8=4063/路0=3372, 五节3615/1205(漏电残压,阈值取3900) */
+#define DI_PSH_EXT_CH   (8)
+#define DI_PSH_RET_SLOT (6)      /* J2-12 推杆缩到位=五节: 五节槽6路8=4064/路0=3371, 六节为0 */
+#define DI_PSH_RET_CH   (8)
 
 /* P1/P2 压力输入格子（2026-12-09 台架灌电流实测：P1=槽0路1、P2=槽6路1；
  * 原认的路9 饱和 4067 不可用。步0全低基线下前端即已工作，无使能脚） */
@@ -411,10 +411,11 @@ static uint32_t g_host_hb_last_ms = 0;    /* 上次收到 0x718 的 ms 时刻 */
 static uint8_t  g_hb_init_sent = 0;       /* INIT 心跳已发过 */
 static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
-static uint32_t g_duty = 0x20u;           /* SDO 0x2010 工况（upload-3 实测屏读回值 0x20） */
+static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
 static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B；本车 JTC10H6B-1JC 实测为 0x22） */
-static uint32_t g_boom_sec = 1u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；本车当前六节，推杆到位DI定位前默认六节） */
+static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
+static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
 static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
@@ -456,9 +457,9 @@ static uint32_t param_csum(const param_t *p) {
     return s;
 }
 static void param_apply(const param_t *p) {
-    g_vehicle = p->vehicle; g_duty = p->duty;
-    /* 臂节不从旧参数恢复: 推杆到位DI未定位前, 本车按当前六节上报;
-       旧存档boom_sec=0会让屏一直收到五节标志。 */
+    g_vehicle = p->vehicle;
+    /* 臂节/工况不从旧参数恢复: 推杆到位DI未定位前按实车当前五节+3倍率上报;
+       旧存档会把模式和倍率带偏, 屏图标不显示。 */
     /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
 }
@@ -810,7 +811,7 @@ static void send_pdos(void)
     d[0] = g_io_b0; d[1] = 0; d[2] = g_io_b2; d[3] = 0;
     /* 字节7：屏读 bit2=五节/bit1=六节（2026-12-09 重读）；bit0 基线恒1，保留 */
     d[4] = g_io_b4; d[5] = g_io_b5; d[6] = 0;
-    d[7] = (uint8_t)(0x01u | (g_boom_sec ? 0x02u : 0x04u));
+    d[7] = g_sec_state;
     (void)can_send(ID_PDO_IO, d);
     /* 0x298 吊重：额定/实际/百分比×100/修正前（屏帧格式） */
     if (g_torque_ok) torque_fill_298(d, &g_torque);
@@ -826,7 +827,8 @@ static void send_pdos(void)
     (void)can_send(ID_PDO_FLT, d);
     /* 0x2F8 臂节到位状态: 原厂到位CF/切换中3F。推杆屏蔽且到位DI未定位,
        当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
-    d[0] = 0xCFu; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    d[0] = (g_sec_state == 0x01u) ? 0x3Fu : 0xCFu;
+    d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_SEC, d);
     /* 原厂其余周期帧（56switch.asc实测）: 屏可能以帧齐全判控制器在线/车型UI。
        188/398/498/3B8/4B8/4D8/388/488/3A8/4A8/4C8恒01 00...;
@@ -1119,6 +1121,17 @@ int main(void)
             di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
             g_p1_raw = di_read(P1_SLOT, P1_CH);
             g_p2_raw = di_read(P2_SLOT, P2_CH);
+            /* 臂节按推杆到位开关实测: 伸到位(槽1路8>3900)=六节,
+               缩到位(槽6路8>2048)=五节, 皆无/皆有=切换中 */
+            {
+                uint16_t ext_raw = di_read(DI_PSH_EXT_SLOT, DI_PSH_EXT_CH);
+                uint16_t ret_raw = di_read(DI_PSH_RET_SLOT, DI_PSH_RET_CH);
+                int ext_on = ext_raw > 3900u;
+                int ret_on = ret_raw > DI_HIGH_RAW;
+                if (ext_on && !ret_on) { g_boom_sec = 1u; g_sec_state = 0x03u; }
+                else if (ret_on && !ext_on) { g_boom_sec = 0u; g_sec_state = 0x05u; }
+                else g_sec_state = 0x01u;
+            }
             g_p1_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * P1_FACTORY_SCALE_NUM / P1_FACTORY_SCALE_DEN);
             g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
         }
