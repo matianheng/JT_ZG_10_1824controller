@@ -569,7 +569,9 @@ static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
     return (int32_t)(4809LL * cg_horiz_cm / 1000); /* 基本臂重 4.809t，结构表 */ /* 0.01t × cm /1000 = 0.01t·m */
 }
 static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
-static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
+static uint8_t  g_fault = 0;              /* 0x2D8 byte0（屏位定义: bit0超载 bit2过卷 bit7强制） */
+static uint8_t  g_fault_b2 = 0;           /* 0x2D8 byte2（屏位定义: 压力1/2故障2位编码, 1=断线） */
+static uint8_t  g_io_b5 = 0;              /* 0x1F8 byte5 DI位: bit0副钩过卷信号（正常态高） */
 static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
 static uint8_t  g_io_b4 = 0u;            /* 0x1F8 byte4 DI位：bit0主令 bit1强制 bit2超载解除 bit4模式 */
 static uint8_t  g_io_b2 = 0x08u;         /* 0x1F8 byte2：原厂基线常量（标定报文 81 00 08 00 47 01 00 05） */
@@ -807,7 +809,7 @@ static void send_pdos(void)
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
     d[0] = g_io_b0; d[1] = 0; d[2] = g_io_b2; d[3] = 0;
     /* 字节7：屏读 bit2=五节/bit1=六节（2026-12-09 重读）；bit0 基线恒1，保留 */
-    d[4] = g_io_b4; d[5] = 0; d[6] = 0;
+    d[4] = g_io_b4; d[5] = g_io_b5; d[6] = 0;
     d[7] = (uint8_t)(0x01u | (g_boom_sec ? 0x02u : 0x04u));
     (void)can_send(ID_PDO_IO, d);
     /* 0x298 吊重：额定/实际/百分比×100/修正前（屏帧格式） */
@@ -818,8 +820,8 @@ static void send_pdos(void)
     if (g_torque_ok) torque_fill_2a8(d, &g_torque);
     else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
     (void)can_send(ID_PDO_AMP, d);
-    /* 0x2D8 故障位图（自研位定义） */
-    d[0] = g_fault; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x2D8 故障位图（屏位定义） */
+    d[0] = g_fault; d[1] = 0; d[2] = g_fault_b2; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_FLT, d);
     /* 0x2F8 臂节到位状态: 原厂到位CF/切换中3F。推杆屏蔽且到位DI未定位,
        当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
@@ -1144,18 +1146,27 @@ int main(void)
         uint8_t overload = 0;
         if (overload) cut_dn = 1u;
 #endif
-        /* 0x2D8 故障位图（P1/P2 断线只在首次采样后判断，避免上电误报） */
-        g_fault = 0;
-        if (qh_timeout) g_fault |= FLT_QH_TIMEOUT;
-        if (host_timeout) g_fault |= FLT_HOST_TIMEOUT;
-        if (ms >= 100u) {
-            if (g_p1_raw <= P_RAW_OPEN) g_fault |= FLT_P1_OPEN;
-            if (g_p2_raw <= P_RAW_OPEN) g_fault |= FLT_P2_OPEN;
-        }
         g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
-        /* 0x1F8 IO 状态字节（upload-3 推断位图） */
+        /* 0x2D8 按屏位定义发（旧自研位0x02在屏眼里是设备故障, 全程假故障）:
+           byte0 bit0超载 bit2过卷 bit7强制; byte2压力1/2断线编码1。
+           主机/0x192超时屏无对应位, 不再塞进故障帧。 */
+        g_fault = 0;
+        g_fault_b2 = 0;
+        if (g_torque_ok && g_torque.rated_valid && g_torque.pct_x100 >= 10000u)
+            g_fault |= (1u << 0);
+        if (over_hoist) g_fault |= (1u << 2);
+        if (g_force_on) g_fault |= (1u << 7);
+        if (ms >= 100u) {
+            if (g_p1_raw <= P_RAW_OPEN) g_fault_b2 |= 1u;
+            if (g_p2_raw <= P_RAW_OPEN) g_fault_b2 |= (1u << 2);
+        }
+        (void)qh_timeout; (void)host_timeout;
+        /* 0x1F8 IO 状态字节（屏源码位表） */
         g_io_b0 = (uint8_t)(0x80u | (master_on ? 1u : 0u));
-        g_io_b4 = (uint8_t)((master_on ? 1u : 0u) | (g_force_on ? (1u << 1) : 0u) | ((di_ovld_raw > DI_HIGH_RAW) ? (1u << 2) : 0u) | (telesc ? (1u << 4) : 0u)); /* byte4 DI位: bit0主令 bit1强制 bit2超载解除 bit4模式(屏源码) */
+        /* byte4: bit0主令 bit1强制 bit2超载解除 bit4模式 bit6过卷信号(正常态高,
+           原厂57=0101 0111); byte5 bit0副钩过卷信号(正常态高, 原厂01) */
+        g_io_b4 = (uint8_t)((master_on ? 1u : 0u) | (g_force_on ? (1u << 1) : 0u) | ((di_ovld_raw > DI_HIGH_RAW) ? (1u << 2) : 0u) | (telesc ? (1u << 4) : 0u) | ((!g_over_hoist_main && !qh_timeout) ? (1u << 6) : 0u));
+        g_io_b5 = (uint8_t)((!g_over_hoist_aux && !qh_timeout) ? 1u : 0u);
         g_io_b2 = 0x08u; /* byte2 不是超载解除位（屏读 byte4 bit2），恢复原厂基线 */
         if (di_ready) {
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
