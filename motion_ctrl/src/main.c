@@ -793,7 +793,7 @@ static void send_pdos(void)
     d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
     d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
     d[4] = 0; d[5] = 0;
-    d[6] = (uint8_t)(g_len_cm & 0xFF); d[7] = (uint8_t)((g_len_cm >> 8) & 0xFF); /* L2 同填，屏台架已验显示 */
+    d[6] = 0; d[7] = 0; /* 原厂尾字节恒0; 填L2会让屏工况框显臂长且臂节图标不显示 */
     (void)can_send(ID_PDO_LEN, d);
     /* 0x1A8 角度：bytes0-1 拉线原始值、bytes2-3 角度（0.01°），同原厂实车格式 */
     d[0] = (uint8_t)(g_ang_raw & 0xFFu); d[1] = (uint8_t)(g_ang_raw >> 8);
@@ -827,7 +827,7 @@ static void send_pdos(void)
     (void)can_send(ID_PDO_FLT, d);
     /* 0x2F8 臂节到位状态: 原厂到位CF/切换中3F。推杆屏蔽且到位DI未定位,
        当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
-    d[0] = (g_sec_state == 0x01u) ? 0x3Fu : 0xCFu;
+    d[0] = (g_sec_state == 0x03u) ? 0xCFu : 0x3Fu; /* 原厂实测: 六节CF, 五节/切换3F */
     d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_SEC, d);
     /* 原厂其余周期帧（56switch.asc实测）: 屏可能以帧齐全判控制器在线/车型UI。
@@ -841,10 +841,12 @@ static void send_pdos(void)
         uint8_t e[8] = {1u, 0, 0, 0, 0, 0, 0, 0};
         for (uint32_t i = 0; i < sizeof(kFactoryIds) / sizeof(kFactoryIds[0]); i++)
             (void)can_send(kFactoryIds[i], e);
-        e[0] = 0; e[4] = 7u; e[6] = 1u;
-        (void)can_send(0x1C8u, e);
+        e[0] = 0;
+        e[4] = (uint8_t)(g_p2_raw & 0xFFu); e[5] = (uint8_t)(g_p2_raw >> 8);
+        e[6] = (uint8_t)(g_p2_001mpa & 0xFFu); e[7] = (uint8_t)(g_p2_001mpa >> 8);
+        (void)can_send(0x1C8u, e); /* 原厂1C8/1D8后四字节=P2原始/MPa */
         (void)can_send(0x1D8u, e);
-        e[4] = 0; e[5] = 0x63u; e[6] = 0;
+        e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
         (void)can_send(0x2B8u, e);
         (void)can_send(0x2C8u, e);
     }
