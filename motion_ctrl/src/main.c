@@ -413,7 +413,7 @@ static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
-static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B；本车 JTC10H6B-1JC 实测为 0x22） */
+static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
 static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
 static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
@@ -457,8 +457,8 @@ static uint32_t param_csum(const param_t *p) {
     return s;
 }
 static void param_apply(const param_t *p) {
-    g_vehicle = p->vehicle;
-    /* 臂节/工况不从旧参数恢复: 推杆到位DI未定位前按实车当前五节+3倍率上报;
+    (void)p;
+    /* 车型/臂节/工况不从旧参数恢复: 旧存档车型0x22会让屏隐藏臂节图标;
        旧存档会把模式和倍率带偏, 屏图标不显示。 */
     /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
