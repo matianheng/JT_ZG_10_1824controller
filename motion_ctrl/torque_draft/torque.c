@@ -163,8 +163,11 @@ int32_t torque_apply_corr(const torque_cal_t *cal,
     if (bilinear_centi(grid->len_cm, grid->n_len,
                        grid->angle_centi_deg, grid->n_ang,
                        grid->delta_centi_t,
-                       len_cm, angle_centi_deg, &v) == 0)
-        w += v;
+                       len_cm, angle_centi_deg, &v) == 0) {
+        int32_t grid_scale = (cal && cal->corr_grid_scale_permille > 0)
+            ? cal->corr_grid_scale_permille : 1000;
+        w += (int32_t)(((int64_t)v * grid_scale) / 1000);
+    }
     return w;
 }
 

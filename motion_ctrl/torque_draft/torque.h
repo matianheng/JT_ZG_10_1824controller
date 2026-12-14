@@ -57,8 +57,8 @@ typedef struct {
                               定性待定：空钩悬空屏显≈0.45t 则为零点偏（A），
                               ≈0 则为试验口径漏计钩重（B），见 analysis_round2 */
     int32_t  k_scale_permille; /* 吊重比例系数千分比，2026-12-10 标定拟合 */
-    int32_t  corr_centi_t; /* 实验修正常数项 0.01t：先取 -45（扣掉 +0.45t 系统偏高），
-                              待空钩判据定性后改；角度分段修正见 corr_grid */
+    int32_t  corr_centi_t; /* 实验修正常数项 0.01t；角度分段修正见 corr_grid */
+    int32_t  corr_grid_scale_permille; /* 修正面比例千分比；0 按 1000 处理 */
     int32_t  hinge_d_cm;   /* 回转中心到臂架铰点水平偏距 d（cm），实车量一次写死 */
     int32_t  hinge_h0_cm;  /* 铰点高度 h0（cm），实车量一次写死 */
     uint8_t  cut_enable;   /* 超载切断总开关：0=只上报不切断（默认），1=允许切断 */
