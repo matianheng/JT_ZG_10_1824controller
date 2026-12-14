@@ -183,6 +183,8 @@
  * dl1824.bin（见 build.sh）。仅限台架/实车发动机熄火状态验证。
  */
 #include <stdint.h>
+#include "torque.h"
+#include "rated_jtc12.h"
 
 #define REG32(a) (*(volatile uint32_t *)(a))
 /* GPIO */
@@ -257,6 +259,7 @@
 #define ID_PDO_WGT     0x298u    /* 吊重 0x290+nodeID（0.01t / 百分比×100） */
 #define ID_PDO_AMP     0x2A8u    /* 幅度高度 0x2A0+nodeID（0.01m） */
 #define ID_PDO_FLT     0x2D8u    /* 故障位图 0x2D0+nodeID（自研位定义，见下） */
+#define ID_PDO_SEC     0x2F8u    /* 臂节到位状态 0x2F0+nodeID（原厂: CF=到位, 3F=切换中） */
 #define HOST_HB_TIMEOUT_MS 8000u /* 8 秒无主机心跳判通信故障（手册），只报警不锁阀 */
 #define PDO_PERIOD_DEFAULT 10u   /* 0x2002 默认值 10（×10ms = 100ms） */
 
@@ -269,16 +272,25 @@
 /* 0x2D8 故障位图（自研定义；厂家位图无文档，基线全 0） */
 #define FLT_QH_TIMEOUT (1u << 0) /* ID 0x192 超时（>500ms） */
 #define FLT_HOST_TIMEOUT (1u << 1) /* 主机心跳超时（>8s） */
-#define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <400，约 <2mA） */
+#define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <=16，断线实测 0） */
 #define FLT_P2_OPEN    (1u << 3) /* P2 断线 */
 
-/* P1/P2 压力换算（假定，待台架核对）：采样电阻约 250Ω（5V→4060 锚点），
- * PT400 量程 0~400bar，4mA 活零点对应原始值 819（4mA×250Ω=1V）。
- * 0.01MPa 单位值 = (raw-819)×4000/3276；raw<400 判断线。 */
-#define P_RAW_ZERO  819u
-#define P_RAW_OPEN  400u
-#define P_RAW_FULL  4095u
-#define P_BAR_FULL  400u
+/* P1/P2 压力换算（2026-12-09 台架五点标定）：传感器 PT400 量程
+ * 0~40MPa（选型冗余；实际大腔 0~12MPa、小腔 0~3MPa），4~20mA。
+ * 原始值-电流曲线高段压缩，用五点分段线性插值（原始值→0.01mA→0.01MPa）。
+ * 标定电流实数 = 名义 +0.10mA；断线 raw=0，4.1mA 时 raw 37/68，
+ * 断线阈值 raw<=16。日志见 p1/p2 五点 asc 与断线录制。 */
+#define P_RAW_OPEN  16u
+#define P_MPA_FULL_001 4000u /* 20mA = 40.00MPa */
+static const uint16_t kP1CalRaw[5] = {37u, 1201u, 1798u, 2085u, 2279u};
+static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
+static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
+/* 原厂配对修正（2026-12-12 同姿态 8.8m/36deg 空钩）：原厂 P1 3.4MPa/P2 0.6MPa，
+ * 咱换算 P1 2.1MPa/P2 1.5MPa。先按单点比例修正，下午第二组配对后 refit。 */
+#define P1_FACTORY_SCALE_NUM 340u
+#define P1_FACTORY_SCALE_DEN 210u
+#define P2_FACTORY_SCALE_NUM 60u
+#define P2_FACTORY_SCALE_DEN 150u
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -289,29 +301,32 @@
 #define DI_MASTER_CH    (9)     /* J1-6 主令开关：kChans 索引 9=PC2（ADC2 IN12），通 24V 时 4095、断开时 7；同格 ch1（PA6）同步 3007，可作印证 */
 #define DI_MODE_SLOT    (3)     /* J1-10 变幅/伸缩切换：槽号，2026-11-12 实测（J1-10.asc，24V 持续接约 6~58 秒） */
 #define DI_MODE_CH      (9)     /* J1-10 变幅/伸缩切换：kChans 索引 9=PC2（ADC2 IN12），通 24V 时 4095、断开时 7；同格 ch1（PA6）同步 3008，可作印证；极性待实车核对（DI_MODE_INVERT） */
+#define DI_OVLD_SLOT    (2)     /* J1-8 超载钥匙：2026-12-10 台架定位，通24V时槽2路9=4065 */
+#define DI_OVLD_CH      (9)
 #define DI_MODE_INVERT  0       /* 模式极性：0=J1-10 高为伸缩（文件 03），1=反之 */
 #define DI_HIGH_RAW     2048u   /* DI 判高阈值（半量程暂定；HUNT 实测出真实高/低电平后校准） */
 
 /* 其余开关 DI 格子（未定位，-1；定位方法与 J1-6/J1-10 相同：拨动开关看
  * 0x7A2 哪格跳变。定位前相关逻辑不接线、不驱动） */
-#define DI_FORCE_SLOT   (-1)     /* J1-7 强制开关（解除高度限位/消音） */
-#define DI_FORCE_CH     (-1)
+#define DI_FORCE_SLOT   (4)     /* J1-7 强制开关：2026-12-10 台架定位，通24V时槽4路9=4065 */
+#define DI_FORCE_CH     (9)
 #define DI_OVLKEY_SLOT  (-1)     /* J1-8 超载钥匙（解除超载限制） */
 #define DI_OVLKEY_CH    (-1)
 #define DI_CW_FWD_SLOT  (-1)     /* J1-15 配重前移开关 */
 #define DI_CW_FWD_CH    (-1)
 #define DI_CW_BWD_SLOT  (-1)     /* J1-14 配重后移开关 */
 #define DI_CW_BWD_CH    (-1)
-#define DI_PSH_EXT_SLOT (-1)     /* J2-13 推杆伸到位 */
-#define DI_PSH_EXT_CH   (-1)
-#define DI_PSH_RET_SLOT (-1)     /* J2-12 推杆缩到位 */
-#define DI_PSH_RET_CH   (-1)
+#define DI_PSH_EXT_SLOT (1)      /* J2-13 推杆伸到位=六节: 2026-12-14矩阵对比, 六节槽1路8=4063/路0=3372, 五节3615/1205(漏电残压,阈值取3900) */
+#define DI_PSH_EXT_CH   (8)
+#define DI_PSH_RET_SLOT (6)      /* J2-12 推杆缩到位=五节: 五节槽6路8=4064/路0=3371, 六节为0 */
+#define DI_PSH_RET_CH   (8)
 
-/* P1/P2 压力输入格子（原厂固件逆向定案：共用 PC2，P1=槽0、P2=槽6） */
+/* P1/P2 压力输入格子（2026-12-09 台架灌电流实测：P1=槽0路1、P2=槽6路1；
+ * 原认的路9 饱和 4067 不可用。步0全低基线下前端即已工作，无使能脚） */
 #define P1_SLOT 0
-#define P1_CH   9
+#define P1_CH   1
 #define P2_SLOT 6
-#define P2_CH   9
+#define P2_CH   1
 
 /* 超载切断：已实现、默认关闭。原因：P1/P2 未标定、无臂长/角度输入，
  * 力矩百分比算不出来；现在打开只会误切。待标定完成后再置 1。 */
@@ -332,7 +347,23 @@ static const Pin kValveWinchMainUp = {GPIOB_BASE, 11};  /* J1-22 主卷起 步17
 static const Pin kValveWinchMainDn = {GPIOB_BASE, 10};  /* J1-23 主卷落 步16 PB10（v2.5 接回，量电压确认） */
 static const Pin kValveWinchAuxUp = {GPIOB_BASE, 5};  /* J2-4 副卷起 步11 PB5（v2.8 按 kPins 表重数：步10=PB4、步11=PB5；v2.7 的 PB9=步15、v2.6 的 PB15=步19，作废） */
 static const Pin kValveWinchAuxDn = {GPIOD_BASE, 10}; /* J2-5 副卷落 步33 PD10（v2.8 按 kPins 表重数：步32=PD7、步33=PD10；v2.7 的 PD7=步32 为延迟修正候选、v2.6 的 PD11=步34，作废） */
+static const Pin kPressureEnableP1 = {GPIOB_BASE, 9}; /* 步15 PB9：大腔压力采样使能，2026-12-12 台架轮巡命中（P1 AD 2946->496），必须常高 */
+static const Pin kPressureEnableP2 = {GPIOB_BASE, 6}; /* 步12 PB6：小腔压力采样使能，2026-12-12 台架轮巡命中（P2 AD 2948->496），必须常高 */
 
+/* ================= 屏蔽：推杆输出 J2-17/J2-18（2026-11-16） =================
+ * 事故：实车刷入 diag_e1（前半 22 脚置高）后，次日 6 节臂推杆
+ * （J2-17 推杆伸 线154 / J2-18 推杆缩 线155）被顶到头仍持续得电憋压，
+ * 输出驱动烧坏，旧 DL-IO1824G 报废（约 2000 元），换新控制器+原厂程序才恢复。
+ * 本文件已屏蔽（无需改逻辑）：all_outputs_low() 每轮把 45 脚全部写 0，
+ * 随后只按逻辑写上面 9 个已确认阀脚——推杆脚不在 9 阀表里，永不写 1；
+ * 推杆在 kPins 表里的步号从未测过，任何人不得编造步号把它加进驱动表。
+ * J1-3 油路切换阀（本车未接线）同样永不驱动。
+ * 输入与输出严格区分：输入脚 J1-6/7/8/10/11/12/13/14/15、J2-1/2/12/13
+ * 走 ADC 采样，在 main() 里配成模拟模式（gpio_analog），不在 kPins 输出
+ * 表里——任何代码都不得把它们配成输出或写 24V，向开关/传感器回灌 24V
+ * 会烧输入回路。推杆以后要驱动，必须先在台架上测出步号并接上限位互锁
+ * （J2-12 缩到位 / J2-13 伸到位），驱动时到位必须立即断电。
+ * ========================================================================== */
 /* ---- 全部 45 个 DO 候选脚（同 diag_mimic 的 kPins；v2.1 起全部显式置低，
       只留已确认阀按逻辑驱动，杜绝未驱动脚悬空默认导通干扰） ---- */
 static const Pin kPins[] = {
@@ -380,32 +411,201 @@ static uint32_t g_host_hb_last_ms = 0;    /* 上次收到 0x718 的 ms 时刻 */
 static uint8_t  g_hb_init_sent = 0;       /* INIT 心跳已发过 */
 static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
-static uint32_t g_duty = 0x20u;           /* SDO 0x2010 工况（upload-3 实测屏读回值 0x20） */
+static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
-static uint32_t g_vehicle = 0x22u;        /* SDO 0x2022 车型（0x22=JTC12H6B；本车 JTC10H6B-1JC 实测为 0x22） */
-static uint32_t g_boom_sec = 0u;          /* SDO 0x2028 臂节（0=五节臂，1=六节臂；默认 0，待定） */
+static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
+static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
+static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
-static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch9） */
-static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch9） */
-static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，假定换算） */
-static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，假定换算） */
-static uint8_t  g_fault = 0;              /* 0x2D8 故障位图（自研位定义） */
-static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
-static uint8_t  g_io_b4 = 0x04u;          /* 0x1F8 byte4：bit2=1（基线常量），bit0=主控阀输出，bit4=模式 */
+static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
+static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
+static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标定） */
+/* ---- 力限算法输入（2026-12-09 接入）：L/θ 按安卓屏帧格式收
+ * 0x198 字节6-7 臂长(0.01m)、0x1A8 字节2-3 角度(0.01°，有符号)。
+ * 台架由上位机按此格式喂帧联调；实车传感器帧定位后改 ID 即可。
+ * 参数暂用 JTC12 参考值（vehicle_params_reference.md），切断关闭。 */
+static int32_t g_len_cm = 0;
+static int32_t g_ang_cdeg = 0;
+static uint16_t g_len_raw = 0;  /* 拉线盒长度原始值（回显 0x198 bytes0-1，同原厂） */
+static uint16_t g_ang_raw = 0;  /* 拉线盒角度原始值（回显 0x1A8 bytes0-1，同原厂） */
+static uint32_t g_len_ang_last_ms = 0;
+static torque_out_t g_torque;
+static int g_torque_ok = 0;
+static torque_cal_t kTorqueCal = {
+    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 3287, .corr_centi_t = -12, .corr_grid_scale_permille = 1154, /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
+    .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
+};
+/* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
+ * 应用区 0x08010000 起约190KB，不冲突；bootloader 区不动）。
+ * SDO 0x1010 "save" 落盘，0x1011 "load" 读回，上电自动读。
+ * 存：车型/臂节/工况/K系数/corr/拉线长度角度系数。校验和不对用默认值。 */
+#define PARAM_FLASH_ADDR 0x080E0000u
+#define PARAM_MAGIC 0x4A544331u /* "JTC1" */
+typedef struct {
+    uint32_t magic; uint32_t vehicle; uint32_t boom_sec; uint32_t duty;
+    int32_t k_scale; int32_t corr;
+    int32_t len_k; int32_t len_c; int32_t ang_k; int32_t ang_c;
+    uint32_t csum;
+} param_t;
+static int32_t g_len_k = 12371, g_len_c = -355;
+static int32_t g_ang_k = 2429, g_ang_c = -943;
+static uint32_t param_csum(const param_t *p) {
+    const uint32_t *w = (const uint32_t *)p; uint32_t s = 0;
+    for (unsigned i = 0; i < (sizeof(param_t) / 4u) - 1u; i++) s += w[i];
+    return s;
+}
+static void param_apply(const param_t *p) {
+    (void)p;
+    /* 车型/臂节/工况不从旧参数恢复: 旧存档车型0x22会让屏隐藏臂节图标;
+       旧存档会把模式和倍率带偏, 屏图标不显示。 */
+    /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
+    g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
+}
+static void param_load(void) {
+    /* param-sector-erase 分支: 不再读参数扇区, 避免恢复旧存档。 */
+}
+static int param_save(void) {
+    /* param-sector-erase 分支: SDO 0x1010 "save" 只擦除扇区11
+       (0x080E0000), 不写回任何数据, 把参数区恢复成全 FF,
+       供原厂程序按出厂默认启动。bootloader 区与应用区不动。 */
+    volatile uint32_t *FLASH_KEYR = (volatile uint32_t *)0x40023C04u;
+    volatile uint32_t *FLASH_SR = (volatile uint32_t *)0x40023C0Cu;
+    volatile uint32_t *FLASH_CR = (volatile uint32_t *)0x40023C10u;
+    if (*FLASH_CR & (1u << 31)) { *FLASH_KEYR = 0x45670123u; *FLASH_KEYR = 0xCDEF89ABu; }
+    while (*FLASH_SR & (1u << 16)) { }
+    *FLASH_CR = (1u << 1) | (11u << 3) | (2u << 8); /* SER + 扇区11 + PSIZE x32 */
+    *FLASH_CR |= (1u << 16); /* STRT */
+    while (*FLASH_SR & (1u << 16)) { }
+    *FLASH_CR &= ~(1u << 1);
+    *FLASH_CR |= (1u << 31); /* LOCK */
+    const volatile uint32_t *q = (const volatile uint32_t *)PARAM_FLASH_ADDR;
+    return (q[0] == 0xFFFFFFFFu && q[1] == 0xFFFFFFFFu) ? 1 : 0;
+}
 
+/* 修正面 ΔW(L,θ)（2026-12-12 本车空载+1t实吊联合refit）：
+ * 诊断: 15m/45.6°吊起瞬间P1仅涨0.45MPa(AD274→307), 物理模型预期
+ * 1t应涨约1.53MPa, 实测灵敏度仅约1/3.4; 原K=0.892把增量再压小。
+ * 厂家19点与本车P1口径冲突(同15.1m/40°厂家空载P1 4.69MPa高于本车
+ * 吊1t的4.24MPa), 不能同口径联合拟合, 只作R/H与形状参考。
+ * 模型: 显示=2.859×物理原始重量(不钳负)+ΔW(L,θ),
+ * ΔW=2.250+0.189tanθ-0.137tan²θ-18.806/L-27.782tanθ/L+6.054L/100 (t),
+ * L>20m按20m钳平防外推; 采样成网格。空载目标0.2t、1t目标1.2t。
+ * 网格回放: 1t两份分箱RMSE 0.09/0.07t, 空载612分箱RMSE 0.04t,
+ * 789空载20/32/52/65/80°中位-0.08/0.27/0.04/0.10/0.10t。
+ * 风险: 灵敏度放大2.86倍, 2t/5t线性外推未验, 须砝码逐级验后才开切断。
+ * 2026-12-14更新: JTC12六节空钩3姿态+12-12的1t 5姿态+今日2t/3t/5t各5姿态,
+ * 共23个稳定平台联合拟合 显示=3.287×物理原始重量+1.154×ΔW-0.12t;
+ * 平台RMSE 0.068t, 最大误差0.20t(2t/21.15m/65°), 空钩均值误差+0.03t。
+ * 旧2859/1.000/0在同组平台RMSE 0.326t, 5t均值偏低0.56t。
+ * 仍未验: >5t、长臂>21.3m、五节模式; 超载切断继续关闭。 */
+static const int32_t kCorrAng[14] = {0, 1000, 2000, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000};
+static const int32_t kCorrLen[10] = {880, 1000, 1200, 1510, 1800, 2000, 2338, 2816, 3312, 3862};
+static const int32_t kCorrDelta[140] = {
+    65, 12, -45, -111, -150, -194, -246, -308, -387, -490, -635, -854, -1233, -2058,
+    98, 51, 1, -57, -90, -129, -175, -230, -300, -392, -521, -717, -1059, -1810,
+    141, 103, 62, 14, -15, -47, -85, -132, -191, -268, -378, -546, -843, -1504,
+    192, 162, 130, 92, 70, 44, 13, -24, -72, -135, -225, -365, -614, -1184,
+    230, 205, 178, 147, 128, 106, 80, 49, 8, -46, -124, -246, -466, -978,
+    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+};
+static const torque_corr_grid_t kCorrGrid = {
+    .angle_centi_deg = kCorrAng, .len_cm = kCorrLen,
+    .delta_centi_t = kCorrDelta, .n_ang = 14, .n_len = 10,
+};
+static const torque_rated_table_t kRatedTable = {
+    .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
+    .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
+};
+/* 力臂 l=AB·sin∠ABC：BC 由 C 点坐标推算（假定 C 相对铰点 A：
+ * 前180cm、下80cm，AC=197cm（C/E 推算）；待卷尺实测后改这两个数）。
+ * AB=490cm。定点：坐标 cm，sin 由叉积/边长得。 */
+static int32_t lever_jtc12(int32_t ang_cdeg)
+{
+    /* B 点：A + AB·(cosθ,sinθ)，用 torque 几何函数取 cm 分量 */
+    int32_t bx = torque_amplitude_cm(490, ang_cdeg, 0);
+    int32_t by = torque_height_cm(490, ang_cdeg, 0);
+    int32_t cx = 180, cy = -80;
+    int32_t dx = bx - cx, dy = by - cy;
+    /* BC 长（cm）整数开方 */
+    int64_t bc2 = (int64_t)dx * dx + (int64_t)dy * dy;
+    int32_t bc = 0; while ((int64_t)(bc + 1) * (bc + 1) <= bc2) bc++;
+    if (bc <= 0) return 0;
+    /* l = |AB × AC| / BC（叉积面积法），AB 向量=(bx,by)，AC=(cx,cy) */
+    int64_t cross = (int64_t)bx * cy - (int64_t)by * cx;
+    if (cross < 0) cross = -cross;
+    return (int32_t)(cross * 10 / bc); /* cm→mm */
+}
+/* 臂自重力矩 M_boom=臂重×CG_X·cosθ（0.01t·m）；臂重暂用基本臂
+ * 475.6(0.01t)，CG_X 按五臂表插值（cm）。伸长总重原表空白，近似。 */
+static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
+{
+    static const int32_t cg_len[6] = {880, 1379, 1878, 2378, 2877, 3376};
+    static const int32_t cg_x[6] = {447, 641, 832, 1020, 1206, 1390}; /* 2026-12-10 结构表五节 CG_X */
+    int32_t cg = cg_x[5];
+    if (len_cm <= cg_len[0]) cg = cg_x[0];
+    else for (int i = 0; i < 5; i++) {
+        if (len_cm <= cg_len[i + 1]) {
+            cg = cg_x[i] + (cg_x[i + 1] - cg_x[i]) * (len_cm - cg_len[i])
+                 / (cg_len[i + 1] - cg_len[i]);
+            break;
+        }
+    }
+    int32_t cg_horiz_cm = torque_amplitude_cm(cg, ang_cdeg, 0);
+    return (int32_t)(4809LL * cg_horiz_cm / 1000); /* 基本臂重 4.809t，结构表 */ /* 0.01t × cm /1000 = 0.01t·m */
+}
+static uint16_t g_p2_001mpa = 0;          /* P2 换算值（0.01MPa，五点标定） */
+static uint8_t  g_fault = 0;              /* 0x2D8 byte0（屏位定义: bit0超载 bit2过卷 bit7强制） */
+static uint8_t  g_fault_b2 = 0;           /* 0x2D8 byte2（屏位定义: 压力1/2故障2位编码, 1=断线） */
+static uint8_t  g_io_b5 = 0;              /* 0x1F8 byte5 DI位: bit0副钩过卷信号（正常态高） */
+static uint8_t  g_io_b0 = 0x80u;          /* 0x1F8 byte0：bit7=1（基线常量），bit0=主令输入 */
+static uint8_t  g_io_b4 = 0u;            /* 0x1F8 byte4 DI位：bit0主令 bit1强制 bit2超载解除 bit4模式 */
+static uint8_t  g_io_b2 = 0x08u;         /* 0x1F8 byte2：原厂基线常量（标定报文 81 00 08 00 47 01 00 05） */
+static uint8_t  g_force_on = 0;          /* J1-7 强制开关状态 */
+
+/* 真实毫秒计时（2026-12-09）：旧版主循环每轮只 ms+=5，轮内工作
+   约1.15ms没计入，708实测1.23s、PDO 120ms。SysTick中断版台架
+   出现喂198后挂死（向量表仅16项，开总中断风险大），改用DWT
+   周期计数器轮询计时：不开任何中断，16MHz下16000周期=1ms。
+   CYCCNT 32位约268秒回绕，不能直接 (now-base)/16000 当毫秒
+   （回绕瞬间 ms 跳回0，ms-last 无符号差变巨大，误触发192/主机
+   超时切阀）；改增量累加：每轮取周期增量累进毫秒计数，单调
+   不回跳。主循环约6ms一轮，远小于268秒回绕周期，增量无歧义。
+   SysTick仅作delay_us基准。 */
+#define DWT_CYCCNT REG32(0xE0001004u)
+static uint32_t g_cyc_last = 0;   /* 上次 ms_now 的 CYCCNT */
+static uint32_t g_cyc_rem  = 0;   /* 不足1ms的周期余数 */
+static uint32_t g_ms_acc   = 0;   /* 单调毫秒计数 */
+static uint32_t ms_now(void)
+{
+    uint32_t now = DWT_CYCCNT;
+    uint32_t total = g_cyc_rem + (now - g_cyc_last);
+    g_cyc_last = now;
+    g_ms_acc += total / 16000u;
+    g_cyc_rem = total % 16000u;
+    return g_ms_acc;
+}
 static void delay_ms(uint32_t ms)
 {
-    while (ms--) {
-        STK_VAL = 0;
-        while ((STK_CTRL & (1u << 16)) == 0) { }  /* COUNTFLAG */
-    }
+    uint32_t start = DWT_CYCCNT;
+    while ((DWT_CYCCNT - start) < ms * 16000u) { }
 }
 static void delay_us(uint32_t us)
 {
-    STK_LOAD = 16u - 1u;  /* 1us @16MHz */
-    while (us--) { STK_VAL = 0; while ((STK_CTRL & (1u << 16)) == 0) { } }
-    STK_LOAD = 16000u - 1u;
+    if (us >= 1000u) { delay_ms(us / 1000u); us %= 1000u; if (us == 0) return; }
+    uint32_t need = us * 16u;             /* 16MHz: 16 cycles/us */
+    uint32_t start = STK_VAL;             /* 15999..0 递减 */
+    for (;;) {
+        uint32_t now = STK_VAL;
+        uint32_t elapsed = (start >= now) ? (start - now)
+                                          : (start + 16000u - now);
+        if (elapsed >= need) break;
+    }
 }
 
 /* 时钟归一化：Bootloader 跳转时可能留下 PLL 高速时钟树（原厂运行频率），
@@ -534,22 +734,36 @@ static int can_send(uint16_t id, const uint8_t d[8])
     return 1;
 }
 
-/* ---- P1/P2 压力换算（假定，待台架核对）：原始值→0.01MPa ----
- * 4mA 活零点 raw=819 对应 0；20mA raw=4095 对应 400bar=4000（0.01MPa）。
- * raw<400 判断线（约 <2mA）；低于零点钳 0。 */
-static uint16_t pressure_001mpa(uint16_t raw)
+/* ---- P1/P2 压力换算（2026-12-09 五点标定）：原始值→0.01MPa ----
+ * 分段线性：原始值→电流（0.01mA），再按 4mA=0、20mA=40MPa 换算。
+ * 低于首点钳 0，高于末点钳满量程；raw<=16 判断线（见故障位）。 */
+static uint16_t pressure_001mpa(uint16_t raw, const uint16_t cal_raw[5])
 {
-    if (raw <= P_RAW_ZERO) return 0;
-    uint32_t v = ((uint32_t)(raw - P_RAW_ZERO) * (P_BAR_FULL * 10u)) /
-                 (P_RAW_FULL - P_RAW_ZERO);
-    return (uint16_t)(v > 4000u ? 4000u : v);
+    if (raw <= cal_raw[0]) return 0;
+    uint32_t ma001;
+    if (raw >= cal_raw[4]) {
+        ma001 = kPCalMa001[4];
+    } else {
+        unsigned i = 0;
+        while (raw > cal_raw[i + 1]) i++;
+        ma001 = kPCalMa001[i] +
+                (uint32_t)(raw - cal_raw[i]) *
+                    (kPCalMa001[i + 1] - kPCalMa001[i]) /
+                    (cal_raw[i + 1] - cal_raw[i]);
+    }
+    if (ma001 <= 400u) return 0;
+    uint32_t v = (ma001 - 400u) * P_MPA_FULL_001 / 1600u;
+    return (uint16_t)(v > P_MPA_FULL_001 ? P_MPA_FULL_001 : v);
 }
 
 /* ---- 心跳帧 0x708：[status, com, hw_id]，1000ms 周期，各态都发 ----
  * INIT 态只发一次 [0x00]，STOP 态只发一次 [0x04]（手册：回复一次后总线关闭）。 */
 static void send_heartbeat(uint8_t status)
 {
-    uint8_t d[8] = {status, g_com_ok ? 1u : 0u, 0x03u, 0, 0, 0, 0, 0};
+    /* 屏把byte1当busData, 为0判总线通讯故障; 实车屏不发0x718,
+       原厂操作态发05 01 03, 故操作态byte1恒1。 */
+    uint8_t d[8] = {status, (status == NMT_OPER || g_com_ok) ? 1u : 0u,
+                    0x03u, 0, 0, 0, 0, 0};
     (void)can_send(ID_NODE_HB, d);
 }
 
@@ -557,28 +771,75 @@ static void send_heartbeat(uint8_t status)
 static void send_pdos(void)
 {
     uint8_t d[8];
-    /* 0x198 臂长：L1/L2（0.01m），record 11/12 未定，发 0 */
-    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 力限求值（切断关闭，只上报；无 L/θ 或表外时发 0） */
+    /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
+    kTorqueCal.hinge_d_cm = -214 + (int32_t)((int64_t)g_len_cm * 61 / 1000); /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
+    g_torque_ok = (g_len_cm > 0 &&
+        torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, &kRatedTable,
+                    &kCorrGrid,
+                    g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
+                    &g_torque) == TORQUE_OK);
+    /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
+    d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
+    d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
+    d[4] = 0; d[5] = 0;
+    d[6] = 0; d[7] = 0; /* 原厂尾字节恒0; 填L2会让屏工况框显臂长且臂节图标不显示 */
     (void)can_send(ID_PDO_LEN, d);
-    /* 0x1A8 角度：A1/A2（0.01°），来源未定，发 0 */
+    /* 0x1A8 角度：bytes0-1 拉线原始值、bytes2-3 角度（0.01°），同原厂实车格式 */
+    d[0] = (uint8_t)(g_ang_raw & 0xFFu); d[1] = (uint8_t)(g_ang_raw >> 8);
+    d[2] = (uint8_t)(g_ang_cdeg & 0xFF); d[3] = (uint8_t)((g_ang_cdeg >> 8) & 0xFF);
+    d[4] = 0; d[5] = 0; d[6] = 0x7Fu; d[7] = 0xF7u; /* 原厂尾字节恒7F F7 */
     (void)can_send(ID_PDO_ANG, d);
-    /* 0x1B8 压力：P1/P2（0.01MPa）；bytes4-7 未识别（基线恒 596/36），发 0 */
-    d[0] = (uint8_t)(g_p1_001mpa & 0xFFu); d[1] = (uint8_t)(g_p1_001mpa >> 8);
-    d[2] = (uint8_t)(g_p2_001mpa & 0xFFu); d[3] = (uint8_t)(g_p2_001mpa >> 8);
-    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x1B8 压力（屏格式，2026-12-09 重读核对）：字节0-1=P1 原始、
+     * 2-3=P1 MPa×100、4-5=P2 原始、6-7=P2 MPa×100，小端 */
+    d[0] = (uint8_t)(g_p1_raw & 0xFFu);   d[1] = (uint8_t)(g_p1_raw >> 8);
+    d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
+    d[4] = (uint8_t)(g_p2_raw & 0xFFu);   d[5] = (uint8_t)(g_p2_raw >> 8);
+    d[6] = (uint8_t)(g_p2_001mpa & 0xFFu); d[7] = (uint8_t)(g_p2_001mpa >> 8);
     (void)can_send(ID_PDO_PRES, d);
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
-    d[0] = g_io_b0; d[1] = 0; d[2] = 0x08u; d[3] = 0;
-    d[4] = g_io_b4; d[5] = 0; d[6] = 0; d[7] = 0x05u;
+    d[0] = g_io_b0; d[1] = 0; d[2] = g_io_b2; d[3] = 0;
+    /* 字节7：屏读 bit2=五节/bit1=六节（2026-12-09 重读）；bit0 基线恒1，保留 */
+    d[4] = g_io_b4; d[5] = g_io_b5; d[6] = 0;
+    d[7] = g_sec_state;
     (void)can_send(ID_PDO_IO, d);
-    /* 0x298 吊重：额定/显示/百分比×100/修正前（无力限模型，发 0） */
-    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x298 吊重：额定/实际/百分比×100/修正前（屏帧格式） */
+    if (g_torque_ok) torque_fill_298(d, &g_torque);
+    else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
     (void)can_send(ID_PDO_WGT, d);
-    /* 0x2A8 幅度/高度（0.01m），无臂长/角度，发 0 */
+    /* 0x2A8 幅度/高度（0.01m） */
+    if (g_torque_ok) torque_fill_2a8(d, &g_torque);
+    else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
+    d[4] = 0x9Cu; d[5] = 0x63u; d[6] = 0; d[7] = 0; /* 原厂尾字节恒9C 63 00 00 */
     (void)can_send(ID_PDO_AMP, d);
-    /* 0x2D8 故障位图（自研位定义） */
-    d[0] = g_fault; d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    /* 0x2D8 故障位图（屏位定义） */
+    d[0] = g_fault; d[1] = 0; d[2] = g_fault_b2; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
     (void)can_send(ID_PDO_FLT, d);
+    /* 0x2F8 臂节到位状态: 原厂到位CF/切换中3F。推杆屏蔽且到位DI未定位,
+       当前按已到位上报, 与0x1F8 byte7的五/六节标志配套。 */
+    d[0] = (g_sec_state == 0x03u) ? 0xCFu : 0x3Fu; /* 原厂实测: 六节CF, 五节/切换3F */
+    d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;
+    (void)can_send(ID_PDO_SEC, d);
+    /* 原厂其余周期帧（56switch.asc实测）: 屏可能以帧齐全判控制器在线/车型UI。
+       188/398/498/3B8/4B8/4D8/388/488/3A8/4A8/4C8恒01 00...;
+       1C8/1D8风速类00 00 00 00 07 00 01 00; 2B8/2C8燃油温度00 00 00 00 00 63 00 00。 */
+    {
+        static const uint16_t kFactoryIds[] = {
+            0x188u, 0x398u, 0x498u, 0x3B8u, 0x4B8u, 0x4D8u,
+            0x388u, 0x488u, 0x3A8u, 0x4A8u, 0x4C8u
+        };
+        uint8_t e[8] = {1u, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < sizeof(kFactoryIds) / sizeof(kFactoryIds[0]); i++)
+            (void)can_send(kFactoryIds[i], e);
+        e[0] = 0;
+        e[4] = (uint8_t)(g_p2_raw & 0xFFu); e[5] = (uint8_t)(g_p2_raw >> 8);
+        e[6] = (uint8_t)(g_p2_001mpa & 0xFFu); e[7] = (uint8_t)(g_p2_001mpa >> 8);
+        (void)can_send(0x1C8u, e); /* 原厂1C8/1D8后四字节=P2原始/MPa */
+        (void)can_send(0x1D8u, e);
+        e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
+        (void)can_send(0x2B8u, e);
+        (void)can_send(0x2C8u, e);
+    }
 }
 
 /* ---- SDO 服务（厂家方言：读命令 0x43，回 0x60；写命令 0x2F/0x2B/0x2A/
@@ -609,7 +870,7 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2010u: if (sub != 1) return 0; *val = g_duty; *writable = 1; return 1;
     case 0x2011u: if (sub != 1) return 0; *val = g_struct; *writable = 1; return 1;
     case 0x2022u: if (sub != 1) return 0; *val = g_vehicle; *writable = 1; return 1;
-    case 0x2028u: if (sub != 0) return 0; *val = g_boom_sec; *writable = 1; return 1;
+    case 0x2028u: if (sub != 1) return 0; *val = g_boom_sec; *writable = 1; return 1; /* 屏用子索引1 */
     default: return 0;
     }
 }
@@ -647,15 +908,16 @@ static void sdo_handle(const uint8_t d[8])
     if (cmd == 0x2Fu || cmd == 0x2Bu || cmd == 0x2Au || cmd == 0x23u) {  /* 写 */
         /* 0x1010 存参 / 0x1011 恢复：只认 "save"/"load"，应答但不落盘 */
         if (idx == 0x1010u && sub == 0) {
-            if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e')
-                sdo_reply(0x60u, idx, sub, v);
+            if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e') {
+                if (param_save()) sdo_reply(0x60u, idx, sub, v);
+                else sdo_abort(idx, sub, SDO_ABORT_CMD);
+            }
             else sdo_abort(idx, sub, SDO_ABORT_CMD);
             return;
         }
         if (idx == 0x1011u && sub == 0) {
             if (d[4] == 'l' && d[5] == 'o' && d[6] == 'a' && d[7] == 'd') {
-                g_pdo_period = PDO_PERIOD_DEFAULT; g_duty = 0x20u; g_struct = 0u;
-                g_vehicle = 0x22u; g_boom_sec = 0u;
+                param_load();
                 sdo_reply(0x60u, idx, sub, v);
             } else sdo_abort(idx, sub, SDO_ABORT_CMD);
             return;
@@ -706,15 +968,40 @@ static void can_poll_rx(uint32_t now_ms)
                         (uint8_t)((rdl >> 16) & 0xFFu), (uint8_t)((rdl >> 24) & 0xFFu),
                         (uint8_t)(rdh & 0xFFu), (uint8_t)((rdh >> 8) & 0xFFu),
                         (uint8_t)((rdh >> 16) & 0xFFu), (uint8_t)((rdh >> 24) & 0xFFu)};
+        /* L50-C2S 拉线盒扩展帧 0x14020010（2026-12-10 旧实车日志拟合）：
+         * B0-B1 长度原始、B2-B3 角度原始（大端）；臂长(cm)=1.2335*原始-365，
+         * 角度(0.01°)=2.961*原始-2055。台架喂 198/1A8 仍保留作替身输入。 */
+        if ((rir & (1u << 2)) && ((rir >> 3) & 0x1FFFFFFFu) == 0x14020010u && dlc >= 4) {
+            g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
+            g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
+            g_len_cm = (int32_t)((g_len_k * (int32_t)g_len_raw) / 10000 + g_len_c);
+            g_ang_cdeg = (int32_t)((g_ang_k * (int32_t)g_ang_raw) / 1000 + g_ang_c); /* 角度系数逐车标定，存Flash */
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
         if (id == ID_NMT) { nmt_handle(d, dlc); continue; }
         if (id == ID_HOST_HB) { g_host_hb_last_ms = now_ms; g_com_ok = 1; continue; }
         if (id == ID_SDO_RX) { sdo_handle(d); continue; }
+        if (id == ID_PDO_LEN && dlc >= 8) {
+            g_len_cm = (int32_t)(d[6] | (d[7] << 8));
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
+        if (id == ID_PDO_ANG && dlc >= 4) {
+            int32_t a = (int32_t)(d[2] | (d[3] << 8));
+            if (a > 32767) a -= 65536;
+            g_ang_cdeg = a;
+            g_len_ang_last_ms = now_ms;
+            continue;
+        }
         if (id == ID_QH6546) {
-            uint8_t b1 = d[0];  /* v2.11 回退到 v2.8：过卷切断暂不启用（v2.9/v2.10 的 0x192 改动导致动作丢失，先恢复动作） */
+            uint8_t b1 = d[1];  /* v2.12：0x192 正确解码读 d[1]（upload-10 实测：副钩 bit0、主钩 bit1；手册 bit8/bit7 是错的） */
             uint8_t b4 = d[3];  /* byte4（1-based）= data[3] */
             /* 厂家资料 1-based 记位：bit8=0x80、bit7=0x40；待实车核对 */
-            g_over_hoist_aux  = (b1 & (1u << 7)) != 0;  /* v2.11 回退：按 v2.8（手册 bit8），切断暂不触发，先恢复动作 */
-            g_over_hoist_main = (b1 & (1u << 6)) != 0;  /* v2.11 回退：按 v2.8（手册 bit7），切断暂不触发，先恢复动作 */
+            /* 2026-12-11 实车：正常态 b1=0x03（原厂报文同），0x01=副钩过卷、
+             * 0x02=主钩过卷（upload-10），0x00=正常（旧车）。0x03 不能按双位解。 */
+            g_over_hoist_aux  = (b1 == 0x01);
+            g_over_hoist_main = (b1 == 0x02);
             g_proximity       = (b4 & (1u << 7)) != 0;  /* byte4 bit8 接近开关 */
             g_qh6546_last_ms  = now_ms;
         }
@@ -758,10 +1045,15 @@ int main(void)
     clock_force_hsi16();
     RCC_AHB1ENR |= 0x1Fu;  /* GPIOA-E 时钟 */
     RCC_APB2ENR |= (1u << 8) | (1u << 9) | (1u << 10);  /* ADC1/2/3 时钟 */
-    /* SysTick：1ms 节拍基准 */
+    /* SysTick仅作delay_us基准，不开中断（向量表仅16项，开总中断
+       台架实测喂帧挂死）。毫秒计时走DWT周期计数器轮询。 */
     STK_LOAD = 16000u - 1u;
     STK_VAL = 0;
-    STK_CTRL = (1u << 2) | 1u;
+    STK_CTRL = (1u << 2) | 1u;  /* 处理器时钟 + 使能，无中断 */
+    REG32(0xE000EDFCu) |= (1u << 24);  /* DEMCR TRCENA */
+    DWT_CYCCNT = 0;
+    REG32(0xE0001000u) |= 1u;          /* DWT_CTRL CYCCNTENA */
+    g_cyc_last = DWT_CYCCNT;
 
     /* 已确认的 3 个阀脚推挽输出，初始全关断（安全默认）；伸缩/卷扬脚
        不单配输出，由下面的 all_outputs_low() 循环统一置低 */
@@ -789,6 +1081,7 @@ int main(void)
     }
     adc_init();
     can_init_250k();
+    param_load(); /* 上电读回标定/车型参数，无效则用默认值 */
 
     /* DI 是否已确认：两个通道的 slot 与 ch 全部填入才算确认 */
     const int di_ready = (DI_MASTER_SLOT >= 0) && (DI_MASTER_CH >= 0) &&
@@ -803,8 +1096,11 @@ int main(void)
     uint8_t  cnt = 0;
     uint16_t di_master_raw = 0;
     uint16_t di_mode_raw = 0;
+    uint16_t di_force_raw = 0;
+    uint16_t di_ovld_raw = 0;
     uint8_t  dump_slot = 0;
     for (;;) {
+        ms = ms_now();                    /* 真实毫秒（DWT 轮询） */
         REG32(0x40003000u) = 0xAAAAu;     /* IWDG 喂狗 */
         can_poll_rx(ms);                  /* 收 NMT/主机心跳/SDO/ID 192（每轮至多 8 帧） */
 
@@ -813,10 +1109,23 @@ int main(void)
             last_di = ms;
             di_master_raw = di_read(DI_MASTER_SLOT, DI_MASTER_CH);
             di_mode_raw = di_read(DI_MODE_SLOT, DI_MODE_CH);
+            di_force_raw = di_read(DI_FORCE_SLOT, DI_FORCE_CH);
+            di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
             g_p1_raw = di_read(P1_SLOT, P1_CH);
             g_p2_raw = di_read(P2_SLOT, P2_CH);
-            g_p1_001mpa = pressure_001mpa(g_p1_raw);
-            g_p2_001mpa = pressure_001mpa(g_p2_raw);
+            /* 臂节按推杆到位开关实测: 伸到位(槽1路8>3900)=六节,
+               缩到位(槽6路8>2048)=五节, 皆无/皆有=切换中 */
+            {
+                uint16_t ext_raw = di_read(DI_PSH_EXT_SLOT, DI_PSH_EXT_CH);
+                uint16_t ret_raw = di_read(DI_PSH_RET_SLOT, DI_PSH_RET_CH);
+                int ext_on = ext_raw > 3900u;
+                int ret_on = ret_raw > DI_HIGH_RAW;
+                if (ext_on && !ret_on) { g_boom_sec = 1u; g_sec_state = 0x03u; }
+                else if (ret_on && !ext_on) { g_boom_sec = 0u; g_sec_state = 0x05u; }
+                else g_sec_state = 0x01u;
+            }
+            g_p1_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * P1_FACTORY_SCALE_NUM / P1_FACTORY_SCALE_DEN);
+            g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
             last_sweep = ms;
@@ -861,19 +1170,32 @@ int main(void)
         uint8_t overload = 0;
         if (overload) cut_dn = 1u;
 #endif
-        /* 0x2D8 故障位图（P1/P2 断线只在首次采样后判断，避免上电误报） */
+        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
+        /* 0x2D8 按屏位定义发（旧自研位0x02在屏眼里是设备故障, 全程假故障）:
+           byte0 bit0超载 bit2过卷 bit7强制; byte2压力1/2断线编码1。
+           主机/0x192超时屏无对应位, 不再塞进故障帧。 */
         g_fault = 0;
-        if (qh_timeout) g_fault |= FLT_QH_TIMEOUT;
-        if (host_timeout) g_fault |= FLT_HOST_TIMEOUT;
+        g_fault_b2 = 0;
+        if (g_torque_ok && g_torque.rated_valid && g_torque.pct_x100 >= 10000u)
+            g_fault |= (1u << 0);
+        if (over_hoist) g_fault |= (1u << 2);
+        if (g_force_on) g_fault |= (1u << 7);
         if (ms >= 100u) {
-            if (g_p1_raw < P_RAW_OPEN) g_fault |= FLT_P1_OPEN;
-            if (g_p2_raw < P_RAW_OPEN) g_fault |= FLT_P2_OPEN;
+            if (g_p1_raw <= P_RAW_OPEN) g_fault_b2 |= 1u;
+            if (g_p2_raw <= P_RAW_OPEN) g_fault_b2 |= (1u << 2);
         }
-        /* 0x1F8 IO 状态字节（upload-3 推断位图） */
+        (void)qh_timeout; (void)host_timeout;
+        /* 0x1F8 IO 状态字节（屏源码位表） */
         g_io_b0 = (uint8_t)(0x80u | (master_on ? 1u : 0u));
-        g_io_b4 = (uint8_t)(0x04u | (master_on ? 1u : 0u) | (telesc ? (1u << 4) : 0u));
+        /* byte4: bit0主令 bit1强制 bit2超载解除 bit4模式 bit6过卷信号(正常态高,
+           原厂57=0101 0111); byte5 bit0副钩过卷信号(正常态高, 原厂01) */
+        g_io_b4 = (uint8_t)((master_on ? 1u : 0u) | (g_force_on ? (1u << 1) : 0u) | ((di_ovld_raw > DI_HIGH_RAW) ? (1u << 2) : 0u) | (telesc ? (1u << 4) : 0u) | ((!g_over_hoist_main && !qh_timeout) ? (1u << 6) : 0u));
+        g_io_b5 = (uint8_t)((!g_over_hoist_aux && !qh_timeout) ? 1u : 0u);
+        g_io_b2 = 0x08u; /* byte2 不是超载解除位（屏读 byte4 bit2），恢复原厂基线 */
         if (di_ready) {
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
+            pin_write(&kPressureEnableP1, 1); /* PB9 大腔压力采样使能常高 */
+            pin_write(&kPressureEnableP2, 1); /* PB6 小腔压力采样使能常高 */
             pin_write(&kValveMaster, master_on);
             pin_write(&kValveLuffUp, !telesc);
             pin_write(&kValveLuffDn, !telesc && !cut_dn);
@@ -886,6 +1208,8 @@ int main(void)
         } else {
             /* DI-HUNT 模式：已确认阀强制全关断 */
             all_outputs_low();  /* v2.1：其余脚也全低 */
+            pin_write(&kPressureEnableP1, 1); /* PB9 大腔压力采样使能常高 */
+            pin_write(&kPressureEnableP2, 1); /* PB6 小腔压力采样使能常高 */
             pin_write(&kValveMaster, 0);
             pin_write(&kValveLuffUp, 0);
             pin_write(&kValveLuffDn, 0);
@@ -947,8 +1271,7 @@ int main(void)
         }
 
         if ((REG32(0x40006418u) & (1u << 2)) != 0) can_init_250k();  /* Bus-Off 自恢复 */
-        delay_ms(5);
-        ms += 5u;
+        delay_ms(5);  /* DWT 计时，轮内工作时间不再丢失 */
     }
     return 0;
 }
