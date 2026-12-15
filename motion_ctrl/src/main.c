@@ -802,9 +802,13 @@ static void send_pdos(void)
     (void)can_send(ID_PDO_ANG, d);
     /* 0x1B8 压力（屏格式，2026-12-09 重读核对）：字节0-1=P1 原始、
      * 2-3=P1 MPa×100、4-5=P2 原始、6-7=P2 MPa×100，小端 */
-    d[0] = (uint8_t)(g_p1_raw & 0xFFu);   d[1] = (uint8_t)(g_p1_raw >> 8);
+    /* AD上报对齐原厂口径: 零压约576, 约57.6 AD/MPa(五节表58对采样值/MPa拟合,
+       照片730->2.7MPa/600->0.4MPa验证)。内部MPa与力矩系数不变。 */
+    uint32_t p1_ad = 576u + (uint32_t)g_p1_001mpa * 576u / 1000u;
+    uint32_t p2_ad = 576u + (uint32_t)g_p2_001mpa * 576u / 1000u;
+    d[0] = (uint8_t)(p1_ad & 0xFFu);   d[1] = (uint8_t)(p1_ad >> 8);
     d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
-    d[4] = (uint8_t)(g_p2_raw & 0xFFu);   d[5] = (uint8_t)(g_p2_raw >> 8);
+    d[4] = (uint8_t)(p2_ad & 0xFFu);   d[5] = (uint8_t)(p2_ad >> 8);
     d[6] = (uint8_t)(g_p2_001mpa & 0xFFu); d[7] = (uint8_t)(g_p2_001mpa >> 8);
     (void)can_send(ID_PDO_PRES, d);
     /* 0x1F8 IO 状态（upload-3 推断位图；阀位在帧内不可见，见 README） */
@@ -907,7 +911,7 @@ static void sdo_handle(const uint8_t d[8])
     uint16_t idx = (uint16_t)(d[1] | ((uint16_t)d[2] << 8));
     uint8_t sub = d[3];
     uint8_t v[4] = {d[4], d[5], d[6], d[7]};
-    if (cmd == 0x43u) {  /* 读 */
+    if (cmd == 0x43u || cmd == 0x4Fu) {  /* 读: 0x43四字节/0x4F单字节(安卓车型页) */
         uint32_t val = 0; int wr = 0;
         if (!sdo_lookup(idx, sub, &val, &wr)) { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
         uint8_t r[4] = {(uint8_t)(val & 0xFFu), (uint8_t)((val >> 8) & 0xFFu),
@@ -925,7 +929,7 @@ static void sdo_handle(const uint8_t d[8])
             else sdo_abort(idx, sub, SDO_ABORT_CMD);
             return;
         }
-        if (idx == 0x1011u && sub == 0) {
+        if (idx == 0x1011u && (sub == 0u || sub == 1u)) {  /* 车型页发:01 */
             if (d[4] == 'l' && d[5] == 'o' && d[6] == 'a' && d[7] == 'd') {
                 param_load();
                 sdo_reply(0x60u, idx, sub, v);
