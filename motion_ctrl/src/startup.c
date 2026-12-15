@@ -21,5 +21,5 @@ const uint32_t g_vectors[] = {
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, (uint32_t)Default_Handler,
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, 0, 0, 0, 0,
     (uint32_t)Default_Handler, (uint32_t)Default_Handler, 0,
-    (uint32_t)Default_Handler, (uint32_t)Default_Handler,
+    (uint32_t)Default_Handler, (uint32_t)Default_Handler,  /* 向量15 SysTick（不用中断） */
 };
