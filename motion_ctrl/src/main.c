@@ -876,7 +876,8 @@ static void send_pdos(void)
     const torque_rated_table_t *rated_table =
         (g_sec_state == 0x03u) ? &kRatedTable6 :
         ((g_sec_state == 0x05u) ? &kRatedTable : 0);
-    g_torque_ok = (g_sec_state == 0x03u && g_len_cm >= 880 && g_len_cm <= 2128 &&
+    /* 拉线盒名义8.8m端实测最低8.78m；下限设8.70m，留8cm测量余量。 */
+    g_torque_ok = (g_sec_state == 0x03u && g_len_cm >= 870 && g_len_cm <= 2128 &&
         g_ang_cdeg <= 8000 &&
         g_p1_raw > P_RAW_OPEN && g_p2_raw > P_RAW_OPEN &&
         torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, rated_table,
