@@ -532,6 +532,10 @@ static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
     .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
 };
+static const torque_rated_table_t kRatedTable6 = {
+    .len_cm = kRatedLen6Cm, .amp_cm = kRatedAmp6Cm,
+    .rated_centi_t = kRated6CentiT, .n_len = 6, .n_amp = 23,
+};
 /* 力臂 l=AB·sin∠ABC：BC 由 C 点坐标推算（假定 C 相对铰点 A：
  * 前180cm、下80cm，AC=197cm（C/E 推算）；待卷尺实测后改这两个数）。
  * AB=490cm。定点：坐标 cm，sin 由叉积/边长得。 */
@@ -777,6 +781,34 @@ static void send_heartbeat(uint8_t status)
     (void)can_send(ID_NODE_HB, d);
 }
 
+
+/* 重量显示防抖(参考Codex版): 3点中值剔单帧尖峰 + 非对称IIR平滑,
+ * 增重半量跟随/减重四分之一跟随, +-0.02t死区防末位抖。 */
+typedef struct { int32_t hist[3]; int32_t filtered; uint8_t next; uint8_t init; } wfilter_t;
+static wfilter_t g_wf_raw, g_wf_corr;
+static int32_t median3(int32_t a,int32_t b,int32_t c){
+    if(a>b){int32_t t=a;a=b;b=t;} if(b>c){int32_t t=b;b=c;c=t;}
+    if(a>b){int32_t t=a;a=b;b=t;} return b;
+}
+static int32_t wfilter_apply(wfilter_t *f, int32_t v){
+    if(!f->init){ f->hist[0]=f->hist[1]=f->hist[2]=v; f->filtered=v; f->next=0; f->init=1; return v; }
+    f->hist[f->next]=v; f->next=(uint8_t)((f->next+1u)%3u);
+    int32_t med=median3(f->hist[0],f->hist[1],f->hist[2]);
+    int32_t delta=med-f->filtered;
+    if(delta>=-2 && delta<=2) return f->filtered;
+    if(delta>0) f->filtered += (delta+1)/2;
+    else { int32_t step=delta/4; if(step==0) step=-1; f->filtered += step; }
+    return f->filtered;
+}
+static void torque_filter_apply(torque_out_t *out){
+    out->weight_centi_t = wfilter_apply(&g_wf_raw, out->weight_centi_t);
+    out->weight_corr_centi_t = wfilter_apply(&g_wf_corr, out->weight_corr_centi_t);
+    if(out->rated_valid){
+        out->pct_x100 = torque_pct_x100(out->weight_corr_centi_t, out->rated_centi_t);
+        out->level = torque_level(out->pct_x100);
+    }
+}
+
 /* ---- PDO 周期帧（仅操作态发送；臂长/角度/吊重/幅度暂发 0=未知） ---- */
 static void send_pdos(void)
 {
@@ -784,11 +816,17 @@ static void send_pdos(void)
     /* 力限求值（切断关闭，只上报；无 L/θ 或表外时发 0） */
     /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
     kTorqueCal.hinge_d_cm = -214 + (int32_t)((int64_t)g_len_cm * 61 / 1000); /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
+    /* 五/六节按到位DI选额定表: 六节(03)用六臂表, 五节(05)用五臂表,
+       切换中(01)暂用五臂表只作显示, 不作安全依据。 */
+    const torque_rated_table_t *rated_table =
+        (g_sec_state == 0x03u) ? &kRatedTable6 : &kRatedTable;
     g_torque_ok = (g_len_cm > 0 &&
-        torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, &kRatedTable,
+        torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, rated_table,
                     &kCorrGrid,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
                     &g_torque) == TORQUE_OK);
+    if (g_torque_ok) torque_filter_apply(&g_torque);
+    else { g_wf_raw.init = 0; g_wf_corr.init = 0; }
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
     d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
     d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
