@@ -951,7 +951,8 @@ static void send_pdos(void)
     }
 }
 
-/* ---- SDO 服务（厂家方言：读命令 0x43，回 0x60；写命令 0x2F/0x2B/0x2A/
+/* ---- SDO 服务（厂家方言：0x43 四字节读、0x4F 单字节读，均回 0x60；
+ * 写命令 0x2F/0x2B/0x2A/
  * 0x23，回 0x60；异常回 0x80 + 中止码）。仅预操作/操作态响应。 ---- */
 #define SDO_ABORT_NOOBJ 0x06020000u  /* 对象不存在 */
 #define SDO_ABORT_RDONLY 0x06010002u /* 写只读对象 */
@@ -1006,7 +1007,7 @@ static void sdo_handle(const uint8_t d[8])
     uint16_t idx = (uint16_t)(d[1] | ((uint16_t)d[2] << 8));
     uint8_t sub = d[3];
     uint8_t v[4] = {d[4], d[5], d[6], d[7]};
-    if (cmd == 0x43u) {  /* 读 */
+    if (cmd == 0x43u || cmd == 0x4Fu) {  /* 读：4字节或1字节（安卓车型页用0x4F） */
         uint32_t val = 0; int wr = 0;
         if (!sdo_lookup(idx, sub, &val, &wr)) { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
         uint8_t r[4] = {(uint8_t)(val & 0xFFu), (uint8_t)((val >> 8) & 0xFFu),
