@@ -137,9 +137,10 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
 uint32_t torque_pct_x100(int32_t weight_centi_t, int32_t rated_centi_t);
 torque_level_t torque_level(uint32_t pct_x100);
 
-/* 一站式：输入全部实测值，输出 torque_out_t；任一步失败返回负错误码。
- * grid 可为 NULL（只用常数项）；table 为 NULL 时 rated/pct/level 置 0
- * 并返回 TORQUE_ERR_OUT_OF_RANGE（不静默编额定值）。 */
+/* 一站式：输入全部实测值，输出 torque_out_t。
+ * 几何/实际重量计算失败时返回负错误码；grid 可为 NULL（只用常数项）。
+ * table 为 NULL 或当前姿态无额定工况时，实际重量/幅度/高度仍有效，
+ * rated_valid=0 且 rated/pct 保持 0；调用方不得把这种状态当作安全额定值。 */
 int torque_eval(const torque_cal_t *cal,
                 torque_lever_fn_t lever_fn,
                 torque_boom_fn_t boom_fn,
