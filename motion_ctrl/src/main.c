@@ -819,7 +819,12 @@ static void torque_filter_apply(torque_out_t *out){
  * 带载精度待砝码验证, 超载切断仍关闭。 */
 static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
 static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
-static const int32_t kCorr5CentiT[6][5] = {{0}};
+/* 五节空钩残差(2026-12-16 muse_5.asc全程空钩): AW中位约0.40t, 目标0.20t,
+ * 全表-0.20t。六节带载九点已贴目标, corr6不动。 */
+static const int32_t kCorr5CentiT[6][5] = {
+    {-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
+    {-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
+};
 static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
     while(i<4 && len_cm>kCorr5LenCm[i+1]) i++;
@@ -868,7 +873,12 @@ static void send_pdos(void)
        切换中(01)暂用五臂表只作显示, 不作安全依据。 */
     const torque_rated_table_t *rated_table =
         (g_sec_state == 0x03u) ? &kRatedTable6 : &kRatedTable;
-    g_torque_ok = (g_len_cm > 0 &&
+    /* 有效域门控(借Codex框架,数值按咱数据): 五节8.7~33.8m/<=75deg,
+     * 六节8.7~21.28m/<=80deg; 切换中/压力断线不求值。 */
+    int domain_ok = (g_p1_raw > P_RAW_OPEN && g_p2_raw > P_RAW_OPEN) &&
+        ((g_sec_state == 0x05u && g_len_cm >= 870 && g_len_cm <= 3380 && g_ang_cdeg <= 7500) ||
+         (g_sec_state == 0x03u && g_len_cm >= 870 && g_len_cm <= 2128 && g_ang_cdeg <= 8000));
+    g_torque_ok = (domain_ok && g_len_cm > 0 &&
         torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, rated_table,
                     &kCorrGrid,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
@@ -1085,7 +1095,11 @@ static void can_poll_rx(uint32_t now_ms)
             g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
             g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
             g_len_cm = (int32_t)((g_len_k * (int32_t)g_len_raw) / 10000 + g_len_c);
-            g_ang_cdeg = (int32_t)((g_ang_k * (int32_t)g_ang_raw) / 1000 + g_ang_c); /* 角度系数逐车标定，存Flash */
+            {
+                int32_t a_new = (int32_t)((g_ang_k * (int32_t)g_ang_raw) / 1000 + g_ang_c);
+                /* 角度一阶平滑(2026-12-16用户报飘): alpha=1/4, 停稳抖动压到约1/4 */
+                g_ang_cdeg = (g_ang_cdeg == 0) ? a_new : g_ang_cdeg + (a_new - g_ang_cdeg) / 4;
+            }
             g_len_ang_last_ms = now_ms;
             continue;
         }
@@ -1238,6 +1252,8 @@ int main(void)
              * 咱MPa=台架*2.622, 合并为台架*6.049-9.17。线性比例增益只有一半, 必须带截距。 */
             {
                 int32_t p1v = (int32_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * 6049u / 1000u) - 917;
+                /* 低压端分段平滑接仿射: <2MPa斜率减半, 避免负压钳0死区 */
+                if (p1v < 200) p1v = p1v / 2 + 100;
                 g_p1_001mpa = (uint16_t)(p1v < 0 ? 0 : p1v);
             }
             g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
