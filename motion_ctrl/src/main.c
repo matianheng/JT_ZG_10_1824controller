@@ -819,14 +819,7 @@ static void torque_filter_apply(torque_out_t *out){
  * 带载精度待砝码验证, 超载切断仍关闭。 */
 static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
 static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
-static const int32_t kCorr5CentiT[6][5] = {
-    {-187,-170,-150,-120,-80},
-    {-80,-60,-40,-20,20},
-    {-30,-20,-10,0,40},
-    {-10,-26,-77,-120,-200},
-    {0,-20,-35,-60,-150},
-    {-10,-25,-32,-114,-252},
-};
+static const int32_t kCorr5CentiT[6][5] = {{0}};
 static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
     while(i<4 && len_cm>kCorr5LenCm[i+1]) i++;
@@ -848,13 +841,7 @@ static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
  * 仅六节状态(03)叠加。带载精度待砝码验证。 */
 static const int32_t kCorr6LenCm[] = {900,1500,2300,3000,4000};
 static const int32_t kCorr6AngCdeg[] = {3000,4500,6000,7000};
-static const int32_t kCorr6CentiT[5][4] = {
-    {-170,-206,-180,-120},
-    {-120,-100,-80,-40},
-    {8,0,-10,-30},
-    {16,16,10,0},
-    {36,25,-17,-78},
-};
+static const int32_t kCorr6CentiT[5][4] = {{0}};
 static int32_t corr6_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
     while(i<3 && len_cm>kCorr6LenCm[i+1]) i++;
@@ -1247,7 +1234,12 @@ int main(void)
                 else if (ret_on && !ext_on) { g_boom_sec = 0u; g_sec_state = 0x05u; }
                 else g_sec_state = 0x01u;
             }
-            g_p1_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * P1_FACTORY_SCALE_NUM / P1_FACTORY_SCALE_DEN);
+            /* P1仿射对齐原厂(2026-12-16六节1/3/5t九点): 原厂MPa=2.307*咱MPa-9.17,
+             * 咱MPa=台架*2.622, 合并为台架*6.049-9.17。线性比例增益只有一半, 必须带截距。 */
+            {
+                int32_t p1v = (int32_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * 6049u / 1000u) - 917;
+                g_p1_001mpa = (uint16_t)(p1v < 0 ? 0 : p1v);
+            }
             g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
