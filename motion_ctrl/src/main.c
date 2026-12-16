@@ -287,10 +287,13 @@ static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
 static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
 /* 原厂配对修正（2026-12-12 同姿态 8.8m/36deg 空钩）：原厂 P1 3.4MPa/P2 0.6MPa，
  * 咱换算 P1 2.1MPa/P2 1.5MPa。先按单点比例修正，下午第二组配对后 refit。 */
-#define P1_FACTORY_SCALE_NUM 340u
-#define P1_FACTORY_SCALE_DEN 210u
-#define P2_FACTORY_SCALE_NUM 60u
-#define P2_FACTORY_SCALE_DEN 150u
+/* 内部MPa对齐原厂口径(2026-12-16): 由同姿态配对 P1原厂3.4/咱2.1、
+ * P2原厂0.6/咱1.5 推算, 台架MPa->原厂MPa比例 P1x2.622 P2x0.160。
+ * 系数同步换为五节表99条拟合 k=0.865 corr=-0.42t。 */
+#define P1_FACTORY_SCALE_NUM 2622u
+#define P1_FACTORY_SCALE_DEN 1000u
+#define P2_FACTORY_SCALE_NUM 160u
+#define P2_FACTORY_SCALE_DEN 1000u
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -434,7 +437,7 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 3287, .corr_centi_t = -12, .corr_grid_scale_permille = 1154, /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 865, .corr_centi_t = -42, .corr_grid_scale_permille = 1, /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
     .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
 };
 /* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
@@ -817,12 +820,12 @@ static void torque_filter_apply(torque_out_t *out){
 static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
 static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
 static const int32_t kCorr5CentiT[6][5] = {
-    {-28,-25,-20,-10,0},
-    {-25,-20,-15,-5,20},
-    {-39,-25,-10,20,80},
-    {1,-5,21,80,200},
-    {20,30,96,180,350},
-    {40,80,151,344,607},
+    {-187,-170,-150,-120,-80},
+    {-80,-60,-40,-20,20},
+    {-30,-20,-10,0,40},
+    {-10,-26,-77,-120,-200},
+    {0,-20,-35,-60,-150},
+    {-10,-25,-32,-114,-252},
 };
 static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
@@ -846,11 +849,11 @@ static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
 static const int32_t kCorr6LenCm[] = {900,1500,2300,3000,4000};
 static const int32_t kCorr6AngCdeg[] = {3000,4500,6000,7000};
 static const int32_t kCorr6CentiT[5][4] = {
-    {12,-5,-15,-5},
-    {10,-15,-27,-10},
-    {16,0,10,40},
-    {60,85,110,180},
-    {25,55,140,335},
+    {-170,-206,-180,-120},
+    {-120,-100,-80,-40},
+    {8,0,-10,-30},
+    {16,16,10,0},
+    {36,25,-17,-78},
 };
 static int32_t corr6_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
