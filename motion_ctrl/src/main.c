@@ -798,9 +798,9 @@ static int32_t wfilter_apply(wfilter_t *f, int32_t v){
     f->hist[f->next]=v; f->next=(uint8_t)((f->next+1u)%3u);
     int32_t med=median3(f->hist[0],f->hist[1],f->hist[2]);
     int32_t delta=med-f->filtered;
-    if(delta>=-2 && delta<=2) return f->filtered;
-    if(delta>0) f->filtered += (delta+1)/2;
-    else { int32_t step=delta/4; if(step==0) step=-1; f->filtered += step; }
+    /* 2026-12-16实车停稳AW波动约0.9t, 平滑加强: 死区0.05t, 步长1/8 */
+    if(delta>=-5 && delta<=5) return f->filtered;
+    { int32_t step=delta/8; if(step==0) step=(delta>0)?1:-1; f->filtered += step; }
     return f->filtered;
 }
 static void torque_filter_apply(torque_out_t *out){
