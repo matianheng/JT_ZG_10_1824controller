@@ -809,6 +809,36 @@ static void torque_filter_apply(torque_out_t *out){
     }
 }
 
+
+/* 五节空钩修正面(2026-12-16两份全程空钩报文拟合, 目标0.20t):
+ * 六节修正面外推到五节长臂/高角度崩塌(34m/80deg显示-5.87t),
+ * 本表按臂长x角度双线性补残差, 仅五节状态(05)叠加, 六节不动。
+ * 带载精度待砝码验证, 超载切断仍关闭。 */
+static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
+static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
+static const int32_t kCorr5CentiT[6][5] = {
+    {-28,-25,-20,-10,0},
+    {-25,-20,-15,-5,20},
+    {-39,-25,-10,20,80},
+    {1,-5,21,80,200},
+    {20,30,96,180,350},
+    {40,80,151,344,607},
+};
+static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
+    int i=0,j=0;
+    while(i<4 && len_cm>kCorr5LenCm[i+1]) i++;
+    while(j<3 && ang_cdeg>kCorr5AngCdeg[j+1]) j++;
+    int32_t l0=kCorr5LenCm[i],l1=kCorr5LenCm[i+1];
+    int32_t a0=kCorr5AngCdeg[j],a1=kCorr5AngCdeg[j+1];
+    int32_t lc=len_cm<l0?l0:(len_cm>l1?l1:len_cm);
+    int32_t ac=ang_cdeg<a0?a0:(ang_cdeg>a1?a1:ang_cdeg);
+    int32_t v00=kCorr5CentiT[i][j],v01=kCorr5CentiT[i][j+1];
+    int32_t v10=kCorr5CentiT[i+1][j],v11=kCorr5CentiT[i+1][j+1];
+    int32_t v0=v00+(v01-v00)*(ac-a0)/(a1-a0);
+    int32_t v1=v10+(v11-v10)*(ac-a0)/(a1-a0);
+    return v0+(v1-v0)*(lc-l0)/(l1-l0);
+}
+
 /* ---- PDO 周期帧（仅操作态发送；臂长/角度/吊重/幅度暂发 0=未知） ---- */
 static void send_pdos(void)
 {
@@ -825,6 +855,14 @@ static void send_pdos(void)
                     &kCorrGrid,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
                     &g_torque) == TORQUE_OK);
+    if (g_torque_ok && g_sec_state == 0x05u) {
+        g_torque.weight_corr_centi_t += corr5_centi_t(g_len_cm, g_ang_cdeg);
+        if (g_torque.rated_valid) {
+            g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
+                                                g_torque.rated_centi_t);
+            g_torque.level = torque_level(g_torque.pct_x100);
+        }
+    }
     if (g_torque_ok) torque_filter_apply(&g_torque);
     else { g_wf_raw.init = 0; g_wf_corr.init = 0; }
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
