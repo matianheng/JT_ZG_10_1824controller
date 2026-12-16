@@ -275,22 +275,17 @@
 #define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <=16，断线实测 0） */
 #define FLT_P2_OPEN    (1u << 3) /* P2 断线 */
 
-/* P1/P2 压力换算（2026-12-09 台架五点标定）：传感器 PT400 量程
- * 0~40MPa（选型冗余；实际大腔 0~12MPa、小腔 0~3MPa），4~20mA。
- * 原始值-电流曲线高段压缩，用五点分段线性插值（原始值→0.01mA→0.01MPa）。
- * 标定电流实数 = 名义 +0.10mA；断线 raw=0，4.1mA 时 raw 37/68，
- * 断线阈值 raw<=16。日志见 p1/p2 五点 asc 与断线录制。 */
-#define P_RAW_OPEN  16u
-#define P_MPA_FULL_001 4000u /* 20mA = 40.00MPa */
-static const uint16_t kP1CalRaw[5] = {37u, 1201u, 1798u, 2085u, 2279u};
-static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
-static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
-/* 原厂配对修正（2026-12-12 同姿态 8.8m/36deg 空钩）：原厂 P1 3.4MPa/P2 0.6MPa，
- * 咱换算 P1 2.1MPa/P2 1.5MPa。先按单点比例修正，下午第二组配对后 refit。 */
-#define P1_FACTORY_SCALE_NUM 340u
-#define P1_FACTORY_SCALE_DEN 210u
-#define P2_FACTORY_SCALE_NUM 60u
-#define P2_FACTORY_SCALE_DEN 150u
+/* 原厂 ADC→压力换算：对厂家五/六节数据表中96组 AD/MPa 配对值做线性拟合。
+ * P1 MPa=0.0173892*AD-10.0036；P2 MPa=0.0177366*AD-10.2175。
+ * 例如原厂空钩屏 AD730/600 -> 2.69/0.42MPa。压力显示直接走此标定；
+ * 六节吊重的 P1 力值传递另在 torque_p1_transfer_001mpa() 处理，不能混成比例系数。 */
+#define P_RAW_OPEN 16u
+#define P1_AD_SLOPE_NUM 173892u /* 0.01MPa/count，实际系数 = 173892/100000 */
+#define P1_AD_OFFSET_001 (-1000)
+#define P2_AD_SLOPE_NUM 177366u
+#define P2_AD_OFFSET_001 (-1022)
+#define P_AD_SLOPE_DEN 100000u
+#define P_MPA_MAX_001 4000u
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -420,7 +415,7 @@ static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
 static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
 static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
-static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标定） */
+static uint16_t g_p1_001mpa = 0;          /* P1 原厂AD拟合值（0.01MPa） */
 /* ---- 力限算法输入（2026-12-09 接入）：L/θ 按安卓屏帧格式收
  * 0x198 字节6-7 臂长(0.01m)、0x1A8 字节2-3 角度(0.01°，有符号)。
  * 台架由上位机按此格式喂帧联调；实车传感器帧定位后改 ID 即可。
@@ -434,8 +429,14 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 3287, .corr_centi_t = -12, .corr_grid_scale_permille = 1154, /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 868, .corr_centi_t = -39, .corr_grid_scale_permille = 1000,
     .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
+};
+static torque_cal_t kTorqueCal5 = {
+    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530,
+    .hook_centi_t = 20, .k_scale_permille = 867, .corr_centi_t = -44,
+    .corr_grid_scale_permille = 1000,
+    .hinge_d_cm = -150, .hinge_h0_cm = 273, .cut_enable = 0,
 };
 /* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
  * 应用区 0x08010000 起约190KB，不冲突；bootloader 区不动）。
@@ -494,43 +495,22 @@ static int param_save(void) {
     return (q->magic == PARAM_MAGIC && q->csum == param_csum(q)) ? 1 : 0;
 }
 
-/* 修正面 ΔW(L,θ)（2026-12-12 本车空载+1t实吊联合refit）：
- * 诊断: 15m/45.6°吊起瞬间P1仅涨0.45MPa(AD274→307), 物理模型预期
- * 1t应涨约1.53MPa, 实测灵敏度仅约1/3.4; 原K=0.892把增量再压小。
- * 厂家19点与本车P1口径冲突(同15.1m/40°厂家空载P1 4.69MPa高于本车
- * 吊1t的4.24MPa), 不能同口径联合拟合, 只作R/H与形状参考。
- * 模型: 显示=2.859×物理原始重量(不钳负)+ΔW(L,θ),
- * ΔW=2.250+0.189tanθ-0.137tan²θ-18.806/L-27.782tanθ/L+6.054L/100 (t),
- * L>20m按20m钳平防外推; 采样成网格。空载目标0.2t、1t目标1.2t。
- * 网格回放: 1t两份分箱RMSE 0.09/0.07t, 空载612分箱RMSE 0.04t,
- * 789空载20/32/52/65/80°中位-0.08/0.27/0.04/0.10/0.10t。
- * 风险: 灵敏度放大2.86倍, 2t/5t线性外推未验, 须砝码逐级验后才开切断。
- * 2026-12-14更新: JTC12六节空钩3姿态+12-12的1t 5姿态+今日2t/3t/5t各5姿态,
- * 共23个稳定平台联合拟合 显示=3.287×物理原始重量+1.154×ΔW-0.12t;
- * 平台RMSE 0.068t, 最大误差0.20t(2t/21.15m/65°), 空钩均值误差+0.03t。
- * 旧2859/1.000/0在同组平台RMSE 0.326t, 5t均值偏低0.56t。
- * 2026-12-15 六节空钩新ASC: L=12.12m/68.97°稳定49帧, 中位显示-0.07t,
- * 目标0.20t; 在L=12.0m行65°/70°网格各补+0.25t, 插值后该点约0.21t。
- * 该短臂数据只校零点，未验证加载斜率。81.6°空钩曾报约20.9t，超出本表80°，
- * 因而在send_pdos中禁止输出>80°的吊重。仍未验: >5t、长臂>21.3m、五节模式;
- * 超载切断继续关闭。 */
-static const int32_t kCorrAng[14] = {0, 1000, 2000, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000};
-static const int32_t kCorrLen[10] = {880, 1000, 1200, 1510, 1800, 2000, 2338, 2816, 3312, 3862};
-static const int32_t kCorrDelta[140] = {
-    65, 12, -45, -111, -150, -194, -246, -308, -387, -490, -635, -854, -1233, -2058,
-    98, 51, 1, -57, -90, -129, -175, -230, -300, -392, -521, -717, -1059, -1810,
-    141, 103, 62, 14, -15, -47, -85, -132, -191, -268, -353, -521, -843, -1504,
-    192, 162, 130, 92, 70, 44, 13, -24, -72, -135, -225, -365, -614, -1184,
-    230, 205, 178, 147, 128, 106, 80, 49, 8, -46, -124, -246, -466, -978,
-    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
-    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
-    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
-    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
-    252, 230, 207, 178, 161, 142, 118, 90, 53, 3, -68, -181, -386, -868,
+/* 五节修正面：以厂家五节 99 个有效 AD/MPa/吊载点拟合 K/corr，再按长度×角度
+ * 平均厂家表残差。33.8m/72°只有单点，修正限制在 -0.50t，避免把孤立点当定论。
+ * 训练数据组内 RMSE 约0.11t、最大约0.62t；高载/长臂仍需本车复核。 */
+static const int32_t kCorr5Ang[10] = {4000, 4500, 5000, 5500, 6000, 6500, 7000, 7200, 7400, 7500};
+static const int32_t kCorr5Len[6] = {880, 1380, 1880, 2380, 2880, 3380};
+static const int32_t kCorr5Delta[60] = {
+     5,  6,  6,   3,  15,  15,  15,  15,  15,  15,
+    10, 11, 11,  33,  22,  40,  17,  17,  17,  17,
+     0,  2,  3,  22,   9,  24,   8,   4,  -1,  -1,
+    -8, -5, -2,   0,   1,   1, -18, -15, -12, -10,
+    -8, -8, -8,  -7,  -9, -10, -44, -35, -26, -21,
+   -14,-14,-14, -13, -14, -14, -42, -50, -48, -47,
 };
-static const torque_corr_grid_t kCorrGrid = {
-    .angle_centi_deg = kCorrAng, .len_cm = kCorrLen,
-    .delta_centi_t = kCorrDelta, .n_ang = 14, .n_len = 10,
+static const torque_corr_grid_t kCorrGrid5 = {
+    .angle_centi_deg = kCorr5Ang, .len_cm = kCorr5Len,
+    .delta_centi_t = kCorr5Delta, .n_ang = 10, .n_len = 6,
 };
 static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
@@ -752,26 +732,37 @@ static int can_send(uint16_t id, const uint8_t d[8])
     return 1;
 }
 
-/* ---- P1/P2 压力换算（2026-12-09 五点标定）：原始值→0.01MPa ----
- * 分段线性：原始值→电流（0.01mA），再按 4mA=0、20mA=40MPa 换算。
- * 低于首点钳 0，高于末点钳满量程；raw<=16 判断线（见故障位）。 */
-static uint16_t pressure_001mpa(uint16_t raw, const uint16_t cal_raw[5])
+/* 原厂实测 raw AD→0.01MPa 仿射标定；低于零压力钳0，高于40MPa钳满量程。 */
+static uint16_t pressure_001mpa(uint16_t raw, uint32_t slope_num,
+                                int32_t offset_001mpa)
 {
-    if (raw <= cal_raw[0]) return 0;
-    uint32_t ma001;
-    if (raw >= cal_raw[4]) {
-        ma001 = kPCalMa001[4];
-    } else {
-        unsigned i = 0;
-        while (raw > cal_raw[i + 1]) i++;
-        ma001 = kPCalMa001[i] +
-                (uint32_t)(raw - cal_raw[i]) *
-                    (kPCalMa001[i + 1] - kPCalMa001[i]) /
-                    (cal_raw[i + 1] - cal_raw[i]);
-    }
-    if (ma001 <= 400u) return 0;
-    uint32_t v = (ma001 - 400u) * P_MPA_FULL_001 / 1600u;
-    return (uint16_t)(v > P_MPA_FULL_001 ? P_MPA_FULL_001 : v);
+    int64_t p = (int64_t)raw * slope_num / P_AD_SLOPE_DEN + offset_001mpa;
+    if (p <= 0) return 0;
+    if (p > P_MPA_MAX_001) return P_MPA_MAX_001;
+    return (uint16_t)p;
+}
+
+/* 六节实吊的P1加载响应在1~5t区间较原厂压力曲线压缩。
+ * 扭矩输入使用1/3/5t配对拟合的传递曲线；传感器压力PDO仍发原厂AD换算值。
+ * 低端锚定六节空钩 AD730≈2.7MPa，平滑接到已验证的6MPa节点，避免仿射负压。 */
+static uint16_t torque_p1_transfer_001mpa(uint16_t p1_001mpa)
+{
+    int32_t p = p1_001mpa;
+    if (p <= 270) return (uint16_t)p;
+    if (p < 600)
+        return (uint16_t)(270 + (p - 270) * (467 - 270) / (600 - 270));
+    p = p * 2307 / 1000 - 917; /* 2.307*P1 - 9.17MPa */
+    if (p < 0) p = 0;
+    if (p > (int32_t)P_MPA_MAX_001) p = P_MPA_MAX_001;
+    return (uint16_t)p;
+}
+
+/* 六节低压端空钩锚点在8.8m/48.3°对应0.2t；低端补偿在6MPa收敛到0。 */
+static int32_t torque_six_low_pressure_corr(int32_t p1_001mpa)
+{
+    if (p1_001mpa <= 270) return 13;
+    if (p1_001mpa >= 600) return 0;
+    return (600 - p1_001mpa) * 13 / (600 - 270);
 }
 
 /* ---- 心跳帧 0x708：[status, com, hw_id]，1000ms 周期，各态都发 ----
@@ -852,12 +843,7 @@ static void torque_filter_apply(torque_out_t *out)
 
     out->weight_centi_t = g_torque_filter.raw_filtered;
     out->weight_corr_centi_t = g_torque_filter.corr_filtered;
-    if (out->weight_corr_centi_t > 520) {
-        out->rated_centi_t = 0;
-        out->rated_valid = 0;
-        out->pct_x100 = 0;
-        out->level = TORQUE_LVL_NORMAL;
-    } else if (out->rated_valid) {
+    if (out->rated_valid) {
         out->pct_x100 = torque_pct_x100(out->weight_corr_centi_t,
                                         out->rated_centi_t);
         out->level = torque_level(out->pct_x100);
@@ -868,25 +854,36 @@ static void torque_filter_apply(torque_out_t *out)
 static void send_pdos(void)
 {
     uint8_t d[8];
-    /* 实际重量修正只验证到六节、臂长21.28m；六节原厂额定表按对应
-     * 节数查额定/百分比。五节模型仍未独立拟合；切换中或状态矛盾时
-     * 也不输出力矩。超载切断仍关闭。 */
+    /* 五节、六节分别使用独立重量标定；切换态不输出力矩。切断继续关闭。 */
     /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
     kTorqueCal.hinge_d_cm = -214 + (int32_t)((int64_t)g_len_cm * 61 / 1000); /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
+    kTorqueCal5.hinge_d_cm = kTorqueCal.hinge_d_cm;
+    int is_six = (g_sec_state == 0x03u);
+    int is_five = (g_sec_state == 0x05u);
+    const torque_cal_t *torque_cal = is_six ? &kTorqueCal : &kTorqueCal5;
+    const torque_corr_grid_t *corr_grid = is_five ? &kCorrGrid5 : 0;
     const torque_rated_table_t *rated_table =
-        (g_sec_state == 0x03u) ? &kRatedTable6 :
-        ((g_sec_state == 0x05u) ? &kRatedTable : 0);
-    /* 拉线盒名义8.8m端实测最低8.78m；下限设8.70m，留8cm测量余量。 */
-    g_torque_ok = (g_sec_state == 0x03u && g_len_cm >= 870 && g_len_cm <= 2128 &&
-        g_ang_cdeg <= 8000 &&
-        g_p1_raw > P_RAW_OPEN && g_p2_raw > P_RAW_OPEN &&
-        torque_eval(&kTorqueCal, lever_jtc12, boom_jtc12, rated_table,
-                    &kCorrGrid,
-                    g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
-                    &g_torque) == TORQUE_OK);
-    /* 六节拟合只到含钩 5.2t；超出时保留估算重量供观察，但不发布未经
-     * 验证的额定/百分比。P_RAW_OPEN 两路断线时整组力矩结果无效。 */
-    if (g_torque_ok && g_torque.weight_corr_centi_t > 520) {
+        is_six ? &kRatedTable6 : (is_five ? &kRatedTable : 0);
+    uint16_t p1_torque_001mpa = is_six
+        ? torque_p1_transfer_001mpa(g_p1_001mpa) : g_p1_001mpa;
+    int mode_range_ok =
+        (is_six && g_len_cm >= 870 && g_len_cm <= 2128 && g_ang_cdeg <= 8000) ||
+        (is_five && g_len_cm >= 870 && g_len_cm <= 3380 && g_ang_cdeg <= 7500);
+    g_torque_ok = mode_range_ok && g_p1_raw > P_RAW_OPEN &&
+        g_p2_raw > P_RAW_OPEN &&
+        torque_eval(torque_cal, lever_jtc12, boom_jtc12, rated_table,
+                    corr_grid, p1_torque_001mpa, g_p2_001mpa,
+                    g_len_cm, g_ang_cdeg, &g_torque) == TORQUE_OK;
+    if (g_torque_ok && is_six) {
+        g_torque.weight_corr_centi_t += torque_six_low_pressure_corr(g_p1_001mpa);
+        if (g_torque.rated_valid) {
+            g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
+                                                g_torque.rated_centi_t);
+            g_torque.level = torque_level(g_torque.pct_x100);
+        }
+    }
+    /* 六节实吊拟合只覆盖空钩至含钩5.2t；超过时不发布额定/百分比。 */
+    if (g_torque_ok && is_six && g_torque.weight_corr_centi_t > 520) {
         g_torque.rated_centi_t = 0;
         g_torque.rated_valid = 0;
         g_torque.pct_x100 = 0;
@@ -1241,8 +1238,10 @@ int main(void)
                 else if (ret_on && !ext_on) { g_boom_sec = 0u; g_sec_state = 0x05u; }
                 else g_sec_state = 0x01u;
             }
-            g_p1_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p1_raw, kP1CalRaw) * P1_FACTORY_SCALE_NUM / P1_FACTORY_SCALE_DEN);
-            g_p2_001mpa = (uint16_t)((uint32_t)pressure_001mpa(g_p2_raw, kP2CalRaw) * P2_FACTORY_SCALE_NUM / P2_FACTORY_SCALE_DEN);
+            g_p1_001mpa = pressure_001mpa(g_p1_raw, P1_AD_SLOPE_NUM,
+                                          P1_AD_OFFSET_001);
+            g_p2_001mpa = pressure_001mpa(g_p2_raw, P2_AD_SLOPE_NUM,
+                                          P2_AD_OFFSET_001);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
             last_sweep = ms;
