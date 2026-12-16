@@ -839,6 +839,34 @@ static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     return v0+(v1-v0)*(lc-l0)/(l1-l0);
 }
 
+
+/* 六节空钩修正面(2026-12-16六节全程空钩报文拟合, 目标0.20t):
+ * 与五节同理, 长臂/高角度外推崩塌(40m/70deg显示-3.15t),
+ * 仅六节状态(03)叠加。带载精度待砝码验证。 */
+static const int32_t kCorr6LenCm[] = {900,1500,2300,3000,4000};
+static const int32_t kCorr6AngCdeg[] = {3000,4500,6000,7000};
+static const int32_t kCorr6CentiT[5][4] = {
+    {12,-5,-15,-5},
+    {10,-15,-27,-10},
+    {16,0,10,40},
+    {60,85,110,180},
+    {25,55,140,335},
+};
+static int32_t corr6_centi_t(int32_t len_cm, int32_t ang_cdeg){
+    int i=0,j=0;
+    while(i<3 && len_cm>kCorr6LenCm[i+1]) i++;
+    while(j<2 && ang_cdeg>kCorr6AngCdeg[j+1]) j++;
+    int32_t l0=kCorr6LenCm[i],l1=kCorr6LenCm[i+1];
+    int32_t a0=kCorr6AngCdeg[j],a1=kCorr6AngCdeg[j+1];
+    int32_t lc=len_cm<l0?l0:(len_cm>l1?l1:len_cm);
+    int32_t ac=ang_cdeg<a0?a0:(ang_cdeg>a1?a1:ang_cdeg);
+    int32_t v00=kCorr6CentiT[i][j],v01=kCorr6CentiT[i][j+1];
+    int32_t v10=kCorr6CentiT[i+1][j],v11=kCorr6CentiT[i+1][j+1];
+    int32_t v0=v00+(v01-v00)*(ac-a0)/(a1-a0);
+    int32_t v1=v10+(v11-v10)*(ac-a0)/(a1-a0);
+    return v0+(v1-v0)*(lc-l0)/(l1-l0);
+}
+
 /* ---- PDO 周期帧（仅操作态发送；臂长/角度/吊重/幅度暂发 0=未知） ---- */
 static void send_pdos(void)
 {
@@ -855,8 +883,10 @@ static void send_pdos(void)
                     &kCorrGrid,
                     g_p1_001mpa, g_p2_001mpa, g_len_cm, g_ang_cdeg,
                     &g_torque) == TORQUE_OK);
-    if (g_torque_ok && g_sec_state == 0x05u) {
-        g_torque.weight_corr_centi_t += corr5_centi_t(g_len_cm, g_ang_cdeg);
+    if (g_torque_ok && (g_sec_state == 0x05u || g_sec_state == 0x03u)) {
+        g_torque.weight_corr_centi_t += (g_sec_state == 0x05u)
+            ? corr5_centi_t(g_len_cm, g_ang_cdeg)
+            : corr6_centi_t(g_len_cm, g_ang_cdeg);
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
                                                 g_torque.rated_centi_t);
