@@ -822,8 +822,8 @@ static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
 /* 五节空钩残差(2026-12-16 muse_5.asc全程空钩): AW中位约0.40t, 目标0.20t,
  * 全表-0.20t。六节带载九点已贴目标, corr6不动。 */
 static const int32_t kCorr5CentiT[6][5] = {
-    {-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
-    {-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
+    {-20,-20,-20,-70,-70},{-20,-20,-20,-60,-60},{-20,-20,-20,-40,-40},
+    {-20,-20,-20,-30,-30},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
 };
 static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int i=0,j=0;
@@ -1235,8 +1235,19 @@ int main(void)
             di_mode_raw = di_read(DI_MODE_SLOT, DI_MODE_CH);
             di_force_raw = di_read(DI_FORCE_SLOT, DI_FORCE_CH);
             di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
-            g_p1_raw = di_read(P1_SLOT, P1_CH);
-            g_p2_raw = di_read(P2_SLOT, P2_CH);
+            /* P1/P2原始值16点滑动平均(2026-12-16): 单采样噪声被仿射x6.049放大,
+             * 停稳P1晃约1MPa。断线判定仍用平均后值, raw<=16持续才触发。 */
+            {
+                static uint16_t p1_hist[16], p2_hist[16];
+                static uint8_t p_idx = 0, p_init = 0;
+                uint16_t r1 = di_read(P1_SLOT, P1_CH);
+                uint16_t r2 = di_read(P2_SLOT, P2_CH);
+                if (!p_init) { for (int i=0;i<16;i++){p1_hist[i]=r1;p2_hist[i]=r2;} p_init=1; }
+                p1_hist[p_idx]=r1; p2_hist[p_idx]=r2; p_idx=(uint8_t)((p_idx+1u)&15u);
+                uint32_t s1=0,s2=0;
+                for (int i=0;i<16;i++){s1+=p1_hist[i];s2+=p2_hist[i];}
+                g_p1_raw=(uint16_t)(s1/16u); g_p2_raw=(uint16_t)(s2/16u);
+            }
             /* 臂节按推杆到位开关实测: 伸到位(槽1路8>3900)=六节,
                缩到位(槽6路8>2048)=五节, 皆无/皆有=切换中 */
             {
