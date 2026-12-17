@@ -275,17 +275,20 @@
 #define FLT_P1_OPEN    (1u << 2) /* P1 断线（原始值 <=16，断线实测 0） */
 #define FLT_P2_OPEN    (1u << 3) /* P2 断线 */
 
-/* 原厂 ADC→压力换算：对厂家五/六节数据表中96组 AD/MPa 配对值做线性拟合。
- * P1 MPa=0.0173892*AD-10.0036；P2 MPa=0.0177366*AD-10.2175。
- * 例如原厂空钩屏 AD730/600 -> 2.69/0.42MPa。压力显示直接走此标定；
- * 六节吊重的 P1 力值传递另在 torque_p1_transfer_001mpa() 处理，不能混成比例系数。 */
 #define P_RAW_OPEN 16u
-#define P1_AD_SLOPE_NUM 173892u /* 0.01MPa/count，实际系数 = 173892/100000 */
-#define P1_AD_OFFSET_001 (-1000)
-#define P2_AD_SLOPE_NUM 177366u
-#define P2_AD_OFFSET_001 (-1022)
-#define P_AD_SLOPE_DEN 100000u
+#define P1_RAW_FULL 2279u /* 本机4–20mA五点标定最末点，超过20mA即视为输入越界 */
+#define P2_RAW_FULL 2282u
+#define P1_FACTORY_SLOPE_NUM 173892u /* 厂家 AD→0.01MPa: raw*slope/100000 - 1000 */
+#define P1_FACTORY_OFFSET_001 (-1000)
+#define P2_FACTORY_SLOPE_NUM 177366u
+#define P2_FACTORY_OFFSET_001 (-1022)
+#define FACTORY_AD_DEN 100000u
 #define P_MPA_MAX_001 4000u
+/* 本机 ADC→压力先按各自实测五点电流标定；屏幕 AD 是厂家量纲，不能把
+ * 本机 ADC 原值直接当厂家 AD。厂家 AD/MPa 拟合只用于口径互换。 */
+static const uint16_t kP1CalRaw[5] = {37u, 1201u, 1798u, 2085u, 2279u};
+static const uint16_t kP2CalRaw[5] = {68u, 1203u, 1773u, 2089u, 2282u};
+static const uint16_t kPCalMa001[5] = {410u, 810u, 1210u, 1610u, 2010u};
 
 /* ================= 待填：DI 输入通道（实车 DI-HUNT 定位后填入） ================
  * 含义：该开关在 0x7A2 全矩阵中的位置。(slot, ch) —— slot = 多路复用槽号
@@ -413,9 +416,14 @@ static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：�
 static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
-static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
-static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
-static uint16_t g_p1_001mpa = 0;          /* P1 原厂AD拟合值（0.01MPa） */
+static uint16_t g_p1_raw = 0;             /* P1 本机 ADC 均值（slot0/ch1） */
+static uint16_t g_p2_raw = 0;             /* P2 本机 ADC 均值（slot6/ch1） */
+static uint16_t g_p1_factory_ad = 0;      /* 屏幕厂家量纲 AD，不是本机 ADC 原值 */
+static uint16_t g_p2_factory_ad = 0;
+static uint16_t g_p1_001mpa = 0;          /* P1 厂家口径压力（0.01MPa） */
+static uint16_t g_p2_001mpa = 0;
+static uint8_t g_p1_sample_fault = 1u;
+static uint8_t g_p2_sample_fault = 1u;
 /* ---- 力限算法输入（2026-12-09 接入）：L/θ 按安卓屏帧格式收
  * 0x198 字节6-7 臂长(0.01m)、0x1A8 字节2-3 角度(0.01°，有符号)。
  * 台架由上位机按此格式喂帧联调；实车传感器帧定位后改 ID 即可。
