@@ -904,6 +904,14 @@ static void send_pdos(void)
         g_torque.weight_corr_centi_t += (g_sec_state == 0x05u)
             ? corr5_centi_t(g_len_cm, g_ang_cdeg)
             : corr6_centi_t(g_len_cm, g_ang_cdeg);
+        /* 起落幅摩擦滞回补偿(2026-12-17用户实车确认): 同角度落幅停
+         * AW负、起幅停正常, 差约0.35t。角度变化判定方向, 落幅渐变
+         * 加+0.35t, 起幅渐变撤掉, 停稳保持最后方向补偿。 */
+        { static int32_t prev_ang = 0, dir_comp = 0;
+          int32_t dang = g_ang_cdeg - prev_ang; prev_ang = g_ang_cdeg;
+          int32_t target = (dang < -20) ? 35 : (dang > 20) ? 0 : dir_comp;
+          if (dir_comp < target) dir_comp += 5; else if (dir_comp > target) dir_comp -= 5;
+          g_torque.weight_corr_centi_t += dir_comp; }
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
                                                 g_torque.rated_centi_t);
