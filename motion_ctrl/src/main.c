@@ -423,6 +423,7 @@ static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
 static uint16_t g_p1_raw = 0;             /* P1 大腔原始值（slot0/ch1） */
 static uint16_t g_p2_raw = 0;             /* P2 小腔原始值（slot6/ch1） */
+static uint16_t g_p1_raw_inst = 0, g_p2_raw_inst = 0; /* 未平均瞬时值: 断线/越界判定用, 不延迟 */
 static uint16_t g_p1_001mpa = 0;          /* P1 换算值（0.01MPa，五点标定） */
 /* ---- 力限算法输入（2026-12-09 接入）：L/θ 按安卓屏帧格式收
  * 0x198 字节6-7 臂长(0.01m)、0x1A8 字节2-3 角度(0.01°，有符号)。
@@ -891,7 +892,8 @@ static void send_pdos(void)
      * 1.55MPa, AW假显-2.06t约6秒。角度<=0不求值; 5deg以下P1<3MPa
      * (正常低角度空钩P1约7.5~8.5MPa, 带载更高)判油缸卸荷不求值,
      * 重量/额定/幅度显0, 起幅压力恢复后自动恢复。 */
-    int domain_ok = (g_p1_raw > P_RAW_OPEN && g_p2_raw > P_RAW_OPEN) &&
+    int domain_ok = (g_p1_raw_inst > P_RAW_OPEN && g_p2_raw_inst > P_RAW_OPEN &&
+        g_p1_raw_inst <= 2390u && g_p2_raw_inst <= 2390u) && /* 超20mA标定末点+5%判越界不求值(Codex173ce3b思路) */
         g_ang_cdeg > 0 && !(g_ang_cdeg < 500 && g_p1_001mpa < 300) &&
         ((g_sec_state == 0x05u && g_len_cm >= 870 && g_len_cm <= 3380 && g_ang_cdeg <= 7500) ||
          (g_sec_state == 0x03u && g_len_cm >= 870 && g_len_cm <= 2128 && g_ang_cdeg <= 8000));
@@ -1271,7 +1273,7 @@ int main(void)
                 p1_hist[p_idx]=r1; p2_hist[p_idx]=r2; p_idx=(uint8_t)((p_idx+1u)&15u);
                 uint32_t s1=0,s2=0;
                 for (int i=0;i<16;i++){s1+=p1_hist[i];s2+=p2_hist[i];}
-                g_p1_raw=(uint16_t)(s1/16u); g_p2_raw=(uint16_t)(s2/16u);
+                g_p1_raw=(uint16_t)(s1/16u); g_p2_raw=(uint16_t)(s2/16u); g_p1_raw_inst=r1; g_p2_raw_inst=r2;
             }
             /* 臂节按推杆到位开关实测: 伸到位(槽1路8>3900)=六节,
                缩到位(槽6路8>2048)=五节, 皆无/皆有=切换中 */
@@ -1348,8 +1350,8 @@ int main(void)
         if (over_hoist) g_fault |= (1u << 2);
         if (g_force_on) g_fault |= (1u << 7);
         if (ms >= 100u) {
-            if (g_p1_raw <= P_RAW_OPEN) g_fault_b2 |= 1u;
-            if (g_p2_raw <= P_RAW_OPEN) g_fault_b2 |= (1u << 2);
+            if (g_p1_raw_inst <= P_RAW_OPEN || g_p1_raw_inst > 2390u) g_fault_b2 |= 1u;
+            if (g_p2_raw_inst <= P_RAW_OPEN || g_p2_raw_inst > 2390u) g_fault_b2 |= (1u << 2);
         }
         (void)qh_timeout; (void)host_timeout;
         /* 0x1F8 IO 状态字节（屏源码位表） */
