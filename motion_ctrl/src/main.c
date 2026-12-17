@@ -911,7 +911,7 @@ static void send_pdos(void)
          * 加+0.35t, 起幅渐变撤掉, 停稳保持最后方向补偿。 */
         { static int32_t prev_ang = 0, dir_comp = 0;
           int32_t dang = g_ang_cdeg - prev_ang; prev_ang = g_ang_cdeg;
-          int32_t target = (dang < -20) ? 35 : (dang > 20) ? 0 : dir_comp;
+          static int32_t dir_target = 0; if (dang < -5) dir_target = 35; else if (dang > 5) dir_target = 0; int32_t target = dir_target;
           if (dir_comp < target) dir_comp += 5; else if (dir_comp > target) dir_comp -= 5;
           g_torque.weight_corr_centi_t += dir_comp; }
         if (g_torque.rated_valid) {
