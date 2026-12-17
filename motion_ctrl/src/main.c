@@ -820,9 +820,12 @@ static void torque_filter_apply(torque_out_t *out){
 static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
 static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
 /* 五节空钩残差(2026-12-16 muse_5.asc全程空钩): AW中位约0.40t, 目标0.20t,
- * 全表-0.20t。六节带载九点已贴目标, corr6不动。 */
+ * 全表-0.20t。六节带载九点已贴目标, corr6不动。
+ * 2026-12-17 can-42ef680e.asc全程空钩复核: 停稳波动已降至约0.05~0.09t,
+ * 但15m/56.6deg AW仅0.09t, 故1500cm行6000cdeg列-20->-8(约+0.10t);
+ * 低角度偏高由corr5内15deg以下渐变项处理, 不动其余格。 */
 static const int32_t kCorr5CentiT[6][5] = {
-    {-20,-20,-20,-70,-70},{-20,-20,-20,-60,-60},{-20,-20,-20,-40,-40},
+    {-20,-20,-20,-70,-70},{-20,-20,-8,-60,-60},{-20,-20,-20,-40,-40},
     {-20,-20,-20,-30,-30},{-20,-20,-20,-20,-20},{-20,-20,-20,-20,-20},
 };
 static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
@@ -837,7 +840,16 @@ static int32_t corr5_centi_t(int32_t len_cm, int32_t ang_cdeg){
     int32_t v10=kCorr5CentiT[i+1][j],v11=kCorr5CentiT[i+1][j+1];
     int32_t v0=v00+(v01-v00)*(ac-a0)/(a1-a0);
     int32_t v1=v10+(v11-v10)*(ac-a0)/(a1-a0);
-    return v0+(v1-v0)*(lc-l0)/(l1-l0);
+    int32_t corr = v0+(v1-v0)*(lc-l0)/(l1-l0);
+    /* 低角度空钩偏高(2026-12-17全程空钩): 9.53m在3.2deg AW 0.50t、
+     * 0.5deg 0.58t, 目标0.20t。15deg以下渐变减重, 0deg处-0.38t;
+     * 仅短臂实测过, 10m以内全量、15m处渐变到0, 长臂低角度不外推。 */
+    if (ang_cdeg < 1500 && len_cm < 1500) {
+        int32_t len_permille = (len_cm <= 1000) ? 1000
+            : (1500 - len_cm) * 1000 / 500;
+        corr -= 38 * (1500 - ang_cdeg) / 1500 * len_permille / 1000;
+    }
+    return corr;
 }
 
 
@@ -874,8 +886,13 @@ static void send_pdos(void)
     const torque_rated_table_t *rated_table =
         (g_sec_state == 0x03u) ? &kRatedTable6 : &kRatedTable;
     /* 有效域门控(借Codex框架,数值按咱数据): 五节8.7~33.8m/<=75deg,
-     * 六节8.7~21.28m/<=80deg; 切换中/压力断线不求值。 */
+     * 六节8.7~21.28m/<=80deg; 切换中/压力断线不求值。
+     * 落到底门控(2026-12-17全程空钩): -1.3deg落到底时P1由8.5塌至
+     * 1.55MPa, AW假显-2.06t约6秒。角度<=0不求值; 5deg以下P1<3MPa
+     * (正常低角度空钩P1约7.5~8.5MPa, 带载更高)判油缸卸荷不求值,
+     * 重量/额定/幅度显0, 起幅压力恢复后自动恢复。 */
     int domain_ok = (g_p1_raw > P_RAW_OPEN && g_p2_raw > P_RAW_OPEN) &&
+        g_ang_cdeg > 0 && !(g_ang_cdeg < 500 && g_p1_001mpa < 300) &&
         ((g_sec_state == 0x05u && g_len_cm >= 870 && g_len_cm <= 3380 && g_ang_cdeg <= 7500) ||
          (g_sec_state == 0x03u && g_len_cm >= 870 && g_len_cm <= 2128 && g_ang_cdeg <= 8000));
     g_torque_ok = (domain_ok && g_len_cm > 0 &&
