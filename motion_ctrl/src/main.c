@@ -818,6 +818,20 @@ static void torque_filter_apply(torque_out_t *out){
  * 六节修正面外推到五节长臂/高角度崩塌(34m/80deg显示-5.87t),
  * 本表按臂长x角度双线性补残差, 仅五节状态(05)叠加, 六节不动。
  * 带载精度待砝码验证, 超载切断仍关闭。 */
+/* 每车自标定参数集(torque-accuracy-20261217-1413, 脱机回放验证后接入):
+ * 物理模型打底 + 空钩残差面 + 带载增益 + 方向滞回, 分阶段辨识。
+ * 页面三级采集(空钩网格->复核->带载验收), 断电续采;
+ * 系数A/B双槽+CRC存本车控制器, 拟合在控制器算, 屏只引导。
+ * 本版只定义参数集结构, 不改变现行计算行为。 */
+typedef struct {
+    uint32_t magic;          /* 'CAL1' */
+    uint32_t version;
+    int32_t  gain_permille;  /* 带载增益 */
+    int32_t  corr_centi_t;   /* 全局偏置 */
+    int32_t  hyst_centi_t;   /* 方向滞回量 */
+    int32_t  resid_centi_t[6][5]; /* 空钩残差面 臂长x角度 */
+    uint32_t crc32;
+} calib_params_t;
 static const int32_t kCorr5LenCm[] = {900,1500,1900,2300,2800,3400};
 static const int32_t kCorr5AngCdeg[] = {3000,4500,6000,7000,8000};
 /* 五节空钩残差(2026-12-16 muse_5.asc全程空钩): AW中位约0.40t, 目标0.20t,
