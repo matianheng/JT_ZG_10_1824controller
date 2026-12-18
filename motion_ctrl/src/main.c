@@ -416,6 +416,7 @@ static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
+static uint32_t g_pushrod_cmd = 0xFFu; /* 0x1017推杆命令 0伸1缩, 输出脚定位前屏蔽不驱动 */
 static uint32_t g_calib_points = 0; static uint32_t g_calib_last = 0;
 static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
 static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
@@ -1071,7 +1072,12 @@ static void sdo_handle(const uint8_t d[8])
     }
     if (cmd == 0x2Fu || cmd == 0x2Bu || cmd == 0x2Au || cmd == 0x23u) {  /* 写 */
         /* 0x1010 存参 / 0x1011 恢复：只认 "save"/"load"，应答但不落盘 */
-        if (idx == 0x1010u && sub == 0) {
+        if (idx == 0x1017u && sub == 1) { /* 五六节切换推杆命令: 先应答记录, 输出定位后接驱动 */
+            g_pushrod_cmd = d[4] & 1u;
+            sdo_reply(0x60u, idx, sub, v);
+            return;
+        }
+        if (idx == 0x1010u && (sub == 0 || sub == 1)) { /* 切换页发:01 save */
             if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e') {
                 if (param_save()) sdo_reply(0x60u, idx, sub, v);
                 else sdo_abort(idx, sub, SDO_ABORT_CMD);
