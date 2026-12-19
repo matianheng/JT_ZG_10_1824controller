@@ -443,7 +443,7 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 895 /* 2026-12-18脱机回放: 1t带载偏低约0.1t, 增益865->895, 空钩残差面不动 */, .corr_centi_t = -42, .corr_grid_scale_permille = 1000, /* 千分比: 1000=修正面全量, 原1误缩小1000倍 */ /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 895 /* 2026-12-18脱机回放: 1t带载偏低约0.1t, 增益865->895, 空钩残差面不动 */, .corr_centi_t = -42, .corr_grid_scale_permille = 1, /* 旧模型修正面关掉(现行五节面另算); 0会被代码按1000处理勿改0 */ /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
     .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
 };
 /* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
