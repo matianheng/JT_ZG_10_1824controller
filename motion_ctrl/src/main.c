@@ -469,7 +469,7 @@ static void param_apply(const param_t *p) {
     (void)p;
     /* 车型/臂节/工况不从旧参数恢复: 旧存档车型0x22会让屏隐藏臂节图标;
        旧存档会把模式和倍率带偏, 屏图标不显示。 */
-    /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
+    /* K/corr 从Flash恢复(范围校验); 推杆SDO应答0x60仅表示收到命令, 驱动已撤销不代表切换到位 */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
     if (p->k_scale >= 500 && p->k_scale <= 1500) kTorqueCal.k_scale_permille = p->k_scale;
     if (p->corr >= -300 && p->corr <= 300) kTorqueCal.corr_centi_t = p->corr;
