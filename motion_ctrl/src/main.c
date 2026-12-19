@@ -350,6 +350,8 @@ static const Pin kValveWinchMainUp = {GPIOB_BASE, 11};  /* J1-22 主卷起 步17
 static const Pin kValveWinchMainDn = {GPIOB_BASE, 10};  /* J1-23 主卷落 步16 PB10（v2.5 接回，量电压确认） */
 static const Pin kValveWinchAuxUp = {GPIOB_BASE, 5};  /* J2-4 副卷起 步11 PB5（v2.8 按 kPins 表重数：步10=PB4、步11=PB5；v2.7 的 PB9=步15、v2.6 的 PB15=步19，作废） */
 static const Pin kValveWinchAuxDn = {GPIOD_BASE, 10}; /* J2-5 副卷落 步33 PD10（v2.8 按 kPins 表重数：步32=PD7、步33=PD10；v2.7 的 PD7=步32 为延迟修正候选、v2.6 的 PD11=步34，作废） */
+static const Pin kPushrodExt = {GPIOA_BASE, 10}; /* J2-17 推杆伸 步7 PA10 2026-12-18台架轮巡定位 */
+static const Pin kPushrodRet = {GPIOA_BASE, 9};  /* J2-18 推杆缩 步6 PA9 2026-12-18台架轮巡定位 */
 static const Pin kPressureEnableP1 = {GPIOB_BASE, 9}; /* 步15 PB9：大腔压力采样使能，2026-12-12 台架轮巡命中（P1 AD 2946->496），必须常高 */
 static const Pin kPressureEnableP2 = {GPIOB_BASE, 6}; /* 步12 PB6：小腔压力采样使能，2026-12-12 台架轮巡命中（P2 AD 2948->496），必须常高 */
 
@@ -416,6 +418,8 @@ static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
+static uint32_t g_pushrod_cmd = 0xFFu; /* 0x1017推杆命令 0伸1缩 */
+static uint32_t g_pushrod_start_ms = 0; /* 切换开始时刻, 90s超时停 */
 static uint32_t g_calib_points = 0; static uint32_t g_calib_last = 0;
 static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
 static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
@@ -1034,6 +1038,8 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2022u: if (sub != 1) return 0; *val = g_vehicle; *writable = 1; return 1;
     case 0x2028u: if (sub != 1) return 0; *val = g_boom_sec; *writable = 1; return 1; /* 屏用子索引1 */
     case 0x2030u: *val = g_calib_points; *writable = 1; return 1; /* 标定采集计数 */
+    case 0x2031u: *val = (uint32_t)kTorqueCal.k_scale_permille; *writable = 1; return 1; /* 拟合增益下发 */
+    case 0x2032u: *val = (uint32_t)kTorqueCal.corr_centi_t; *writable = 1; return 1; /* 拟合偏置下发 */
     default: return 0;
     }
 }
@@ -1050,6 +1056,8 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     case 0x2022u: g_vehicle = val & 0xFFu; break;
     case 0x2028u: g_boom_sec = val & 1u; break;
     case 0x2030u: g_calib_points++; g_calib_last = val; break; /* 标定页采集点下发 */
+    case 0x2031u: if (val >= 500u && val <= 1500u) kTorqueCal.k_scale_permille = (int32_t)val; break;
+    case 0x2032u: if ((int32_t)val >= -300 && (int32_t)val <= 300) kTorqueCal.corr_centi_t = (int32_t)val; break;
     default: break;
     }
     (void)sub;
@@ -1071,7 +1079,12 @@ static void sdo_handle(const uint8_t d[8])
     }
     if (cmd == 0x2Fu || cmd == 0x2Bu || cmd == 0x2Au || cmd == 0x23u) {  /* 写 */
         /* 0x1010 存参 / 0x1011 恢复：只认 "save"/"load"，应答但不落盘 */
-        if (idx == 0x1010u && sub == 0) {
+        if (idx == 0x1017u && sub == 1) { /* 五六节切换推杆命令: 先应答记录, 输出定位后接驱动 */
+            g_pushrod_cmd = d[4] & 1u; g_pushrod_start_ms = ms_now();
+            sdo_reply(0x60u, idx, sub, v);
+            return;
+        }
+        if (idx == 0x1010u && (sub == 0 || sub == 1)) { /* 切换页发:01 save */
             if (d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e') {
                 if (param_save()) sdo_reply(0x60u, idx, sub, v);
                 else sdo_abort(idx, sub, SDO_ABORT_CMD);
@@ -1382,6 +1395,16 @@ int main(void)
             all_outputs_low();  /* v2.1：先把 45 脚全置低，再按逻辑写已确认阀 */
             pin_write(&kPressureEnableP1, 1); /* PB9 大腔压力采样使能常高 */
             pin_write(&kPressureEnableP2, 1); /* PB6 小腔压力采样使能常高 */
+            /* 五六节切换推杆驱动: 命令0伸(PA10)/1缩(PA9), 分段10s通1s断,
+               到位(伸03/缩05)立即停, 90s超时停, 防顶头憋压烧输出 */
+            if (g_pushrod_cmd <= 1u) {
+                int done = (g_pushrod_cmd == 0u && g_sec_state == 0x03u) ||
+                           (g_pushrod_cmd == 1u && g_sec_state == 0x05u);
+                uint32_t el = ms - g_pushrod_start_ms;
+                if (done || el >= 90000u) g_pushrod_cmd = 0xFFu;
+                else if ((el % 11000u) < 10000u)
+                    pin_write(g_pushrod_cmd == 0u ? &kPushrodExt : &kPushrodRet, 1);
+            }
             pin_write(&kValveMaster, master_on);
             pin_write(&kValveLuffUp, !telesc);
             pin_write(&kValveLuffDn, !telesc && !cut_dn);
