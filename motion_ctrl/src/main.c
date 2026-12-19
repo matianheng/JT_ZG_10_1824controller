@@ -443,7 +443,7 @@ static torque_out_t g_torque;
 static int g_torque_ok = 0;
 static torque_cal_t kTorqueCal = {
     .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
-    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 895 /* 2026-12-18脱机回放: 1t带载偏低约0.1t, 增益865->895, 空钩残差面不动 */, .corr_centi_t = -42, .corr_grid_scale_permille = 1, /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
+    .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = 895 /* 2026-12-18脱机回放: 1t带载偏低约0.1t, 增益865->895, 空钩残差面不动 */, .corr_centi_t = -42, .corr_grid_scale_permille = 1000, /* 千分比: 1000=修正面全量, 原1误缩小1000倍 */ /* 2026-12-14 JTC12六节空钩/1t/2t/3t/5t共23个稳定姿态联合refit, 见kCorrGrid注释 */
     .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
 };
 /* ---- 参数记忆（2026-12-10）：存内部 Flash 最后一扇区 0x080E0000（128KB，
@@ -471,6 +471,8 @@ static void param_apply(const param_t *p) {
        旧存档会把模式和倍率带偏, 屏图标不显示。 */
     /* K/corr 不再从Flash恢复: 旧存档892/-29会覆盖2026-12-12灵敏度refit(2859/0) */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
+    if (p->k_scale >= 500 && p->k_scale <= 1500) kTorqueCal.k_scale_permille = p->k_scale;
+    if (p->corr >= -300 && p->corr <= 300) kTorqueCal.corr_centi_t = p->corr;
 }
 static void param_load(void) {
     const param_t *p = (const param_t *)PARAM_FLASH_ADDR;
@@ -1038,12 +1040,12 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2022u: if (sub != 1) return 0; *val = g_vehicle; *writable = 1; return 1;
     case 0x2028u: if (sub != 1) return 0; *val = g_boom_sec; *writable = 1; return 1; /* 屏用子索引1 */
     case 0x2030u: *val = g_calib_points; *writable = 1; return 1; /* 标定采集计数 */
-    case 0x2031u: *val = (uint32_t)kTorqueCal.k_scale_permille; *writable = 1; return 1; /* 拟合增益下发 */
-    case 0x2032u: *val = (uint32_t)kTorqueCal.corr_centi_t; *writable = 1; return 1; /* 拟合偏置下发 */
+    case 0x2031u: if (sub != 0) return 0; *val = (uint32_t)kTorqueCal.k_scale_permille; *writable = 1; return 1; /* 拟合增益下发 */
+    case 0x2032u: if (sub != 0) return 0; *val = (uint32_t)kTorqueCal.corr_centi_t; *writable = 1; return 1; /* 拟合偏置下发 */
     default: return 0;
     }
 }
-static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
+static int sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
 {
     switch (idx) {
     case 0x2000u: g_baud = val & 0xFFu; break;      /* 只存不换（换波特率须重启） */
@@ -1056,11 +1058,11 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     case 0x2022u: g_vehicle = val & 0xFFu; break;
     case 0x2028u: g_boom_sec = val & 1u; break;
     case 0x2030u: g_calib_points++; g_calib_last = val; break; /* 标定页采集点下发 */
-    case 0x2031u: if (val >= 500u && val <= 1500u) kTorqueCal.k_scale_permille = (int32_t)val; break;
-    case 0x2032u: if ((int32_t)val >= -300 && (int32_t)val <= 300) kTorqueCal.corr_centi_t = (int32_t)val; break;
+    case 0x2031u: if (val < 500u || val > 1500u) return 0; kTorqueCal.k_scale_permille = (int32_t)val; break;
+    case 0x2032u: if ((int32_t)val < -300 || (int32_t)val > 300) return 0; kTorqueCal.corr_centi_t = (int32_t)val; break;
     default: break;
     }
-    (void)sub;
+    (void)sub; return 1;
 }
 static void sdo_handle(const uint8_t d[8])
 {
@@ -1104,7 +1106,7 @@ static void sdo_handle(const uint8_t d[8])
         if (!wr) { sdo_abort(idx, sub, SDO_ABORT_RDONLY); return; }
         uint32_t val = (uint32_t)d[4] | ((uint32_t)d[5] << 8) |
                        ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
-        sdo_store(idx, sub, val);
+        if (!sdo_store(idx, sub, val)) { sdo_abort(idx, sub, 0x06090030u); return; }
         sdo_reply(0x60u, idx, sub, v);
         return;
     }
@@ -1403,7 +1405,7 @@ int main(void)
                 uint32_t el = ms - g_pushrod_start_ms;
                 if (done || el >= 90000u) g_pushrod_cmd = 0xFFu;
                 else if ((el % 11000u) < 10000u)
-                    pin_write(g_pushrod_cmd == 0u ? &kPushrodExt : &kPushrodRet, 1);
+                    { /* 推杆驱动暂时撤销 */ (void)kPushrodExt; (void)kPushrodRet; }
             }
             pin_write(&kValveMaster, master_on);
             pin_write(&kValveLuffUp, !telesc);
