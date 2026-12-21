@@ -935,6 +935,14 @@ static void send_pdos(void)
           static int32_t dir_target = 0; if (dang < -5) dir_target = 35; else if (dang > 5) dir_target = 0; int32_t target = dir_target;
           if (dir_comp < target) dir_comp += 5; else if (dir_comp > target) dir_comp -= 5;
           g_torque.weight_corr_centi_t += dir_comp; }
+        /* 倍率/大小钩接额定(2026-12-21用户定): 工况低3位0大钩/1小钩,
+         * 倍率=工况>>3; 小钩1倍率。额定=min(性能表, 倍率*单绳2.85t) */
+        { int work_arm = (int)(g_duty & 0x07u);
+          int mag = work_arm == 0 ? (int)((g_duty >> 3) & 0x1Fu) : 1;
+          if (mag < 1) mag = 1; if (mag > 6) mag = 6;
+          int32_t cap = mag * 285;
+          if (g_torque.rated_valid && g_torque.rated_centi_t > cap)
+              g_torque.rated_centi_t = cap; }
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
                                                 g_torque.rated_centi_t);
