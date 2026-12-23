@@ -416,7 +416,7 @@ static uint32_t g_host_hb_last_ms = 0;    /* 上次收到 0x718 的 ms 时刻 */
 static uint8_t  g_hb_init_sent = 0;       /* INIT 心跳已发过 */
 static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
-static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
+static uint32_t g_duty = 0x18u; static uint32_t g_alarm_pct = 0;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
 static uint32_t g_pushrod_cmd = 0xFFu; /* 0x1017推杆命令 0伸1缩 */
 static uint32_t g_pushrod_start_ms = 0; /* 切换开始时刻, 90s超时停 */
@@ -471,6 +471,7 @@ static void param_apply(const param_t *p) {
        旧存档会把模式和倍率带偏, 屏图标不显示。 */
     /* K/corr 从Flash恢复(范围校验); 推杆SDO应答0x60仅表示收到命令, 驱动已撤销不代表切换到位 */
     g_len_k = p->len_k; g_len_c = p->len_c; g_ang_k = p->ang_k; g_ang_c = p->ang_c;
+    if ((p->duty & 0x07u) <= 2u && ((p->duty >> 3) & 0x1Fu) >= 1u && ((p->duty >> 3) & 0x1Fu) <= 6u) g_duty = p->duty;
     if (p->k_scale >= 500 && p->k_scale <= 1500) kTorqueCal.k_scale_permille = p->k_scale;
     if (p->corr >= -300 && p->corr <= 300) kTorqueCal.corr_centi_t = p->corr;
 }
@@ -949,6 +950,7 @@ static void send_pdos(void)
             g_torque.level = torque_level(g_torque.pct_x100);
         }
     }
+    g_alarm_pct = g_torque.pct_x100;
     if (g_torque_ok) torque_filter_apply(&g_torque);
     else { g_wf_raw.init = 0; g_wf_corr.init = 0; }
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
@@ -1385,7 +1387,7 @@ int main(void)
            主机/0x192超时屏无对应位, 不再塞进故障帧。 */
         g_fault = 0;
         g_fault_b2 = 0;
-        if (g_torque_ok && g_torque.rated_valid && g_torque.pct_x100 >= 10000u)
+        if (g_torque_ok && g_torque.rated_valid && g_alarm_pct >= 10000u)
             g_fault |= (1u << 0);
         if (over_hoist) g_fault |= (1u << 2);
         if (g_force_on) g_fault |= (1u << 7);
