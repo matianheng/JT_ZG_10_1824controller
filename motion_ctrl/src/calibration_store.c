@@ -1,0 +1,260 @@
+/* APM32F407VG sector 11. Slot 0 is the existing JTC1 reel record.
+ * New records are independent per arm. Append only, no erases or wraparound. */
+#include "calibration_store.h"
+#include <string.h>
+
+#define LEGACY_MAGIC 0x4a544331u
+#define MAGIC        0x4a544332u
+#define PREVIOUS_PROFILE 0x4a540201u   /* earlier development K/C and pressure scale */
+#define LINEAR_PROFILE   0x4a540202u   /* before Muse directional compensation */
+#define COMMITTED    0x43414c32u
+#define ERASED       UINT32_MAX
+enum { MAGIC_I, PROFILE, UID0, UID1, UID2, ARM, DUTY, REV, PAIR, REEL,
+       RESERVED0, RESERVED1, RESERVED2, RESERVED3, CHECK, SEAL };
+_Static_assert(SEAL + 1 == CAL_WORDS && CAL_SLOTS * CAL_WORDS * 4u == 128u * 1024u,
+               "sector 11 layout");
+cal_store_t cal_store;
+static cal_reel_t current_reel;
+static int legacy_valid;
+
+#ifdef CAL_TEST
+#define program_word cal_test_program
+#else
+#define cal_flash ((volatile uint32_t (*)[CAL_WORDS])0x080E0000u)
+#define cal_uid ((volatile const uint32_t *)0x1FFF7A10u)
+#define cal_flash_kb (*(volatile const uint16_t *)0x1FFF7A22u)
+#define FMC(offset) (*(volatile uint32_t *)(0x40023C00u + (offset)))
+#define FMC_LOCK (1u << 31)
+#define FMC_BUSY (1u << 16)
+#define FMC_ERRORS 0xF2u
+
+static int flash_ready(void)
+{
+    for (unsigned left = 100000; left; --left)
+        if (!(FMC(12) & FMC_BUSY)) return 1;
+    return 0;
+}
+
+/* VDD 2.7..3.6 V, 32-bit parallelism. Never carry an erase bit into CTRL.
+ * Bypass and invalidate the FMC data cache so readback observes the array. */
+static int program_word(volatile uint32_t *address, uint32_t value)
+{
+    if (!flash_ready() || *address != ERASED) return 0;
+    if (value == ERASED) return 1;
+    if (FMC(16) & FMC_LOCK) {
+        FMC(4) = 0x45670123u;
+        FMC(4) = 0xCDEF89ABu;
+    }
+    if (FMC(16) & FMC_LOCK) return 0;
+    uint32_t wait = FMC(0);
+    if (wait & (1u << 10)) {
+        FMC(0) = wait & ~(1u << 10);
+        FMC(0) |= 1u << 12;
+        FMC(0) &= ~(1u << 12);
+    }
+    FMC(12) = FMC_ERRORS | 1u;
+    FMC(16) = (2u << 8) | 1u;
+    *address = value;
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("dsb" ::: "memory");
+#endif
+    int ready = flash_ready();
+    uint32_t status = FMC(12);
+    if (ready) FMC(16) = FMC_LOCK;
+    int ok = ready && (status & (FMC_ERRORS | 1u)) == 1u && *address == value;
+    if (wait & (1u << 10)) FMC(0) = wait;
+    return ok;
+}
+#endif
+
+/* IEEE CRC-32, little-endian word order. Same as java.util.zip.CRC32. */
+uint32_t cal_crc_word(uint32_t crc, uint32_t word)
+{
+    crc = ~crc ^ word;
+    for (unsigned i = 0; i < 32; ++i)
+        crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+    return ~crc;
+}
+
+static uint32_t checksum(const volatile uint32_t *p, unsigned n)
+{
+    uint32_t crc = 0;
+    for (unsigned i = 0; i < n; ++i) crc = cal_crc_word(crc, p[i]);
+    return crc;
+}
+
+static int blank(const volatile uint32_t *p, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i) if (p[i] != ERASED) return 0;
+    return 1;
+}
+
+int cal_pair_valid(uint32_t pair)
+{
+    int32_t k = pair & 0xffffu, c = (int16_t)(pair >> 16);
+    return k >= 700 && k <= 1050 && c >= -100 && c <= 30;
+}
+
+int cal_duty_valid(uint32_t duty)
+{
+    /* Only the main boom. Preserve the entire working-condition word. */
+    uint32_t lines = (duty >> 3) & 31u;
+    return !(duty & 0xffff0007u) && lines >= 1 && lines <= 6;
+}
+
+static int valid_record(unsigned slot, unsigned arm, uint32_t profile)
+{
+    if (!slot || slot >= CAL_SLOTS || (arm != 5 && arm != 6)) return 0;
+    const volatile uint32_t *p = cal_flash[slot];
+    return p[MAGIC_I] == MAGIC && p[PROFILE] == profile &&
+        p[SEAL] == COMMITTED && p[REV] == slot && p[ARM] == arm &&
+        p[UID0] == cal_store.uid[0] && p[UID1] == cal_store.uid[1] &&
+        p[UID2] == cal_store.uid[2] && p[REEL] == cal_store.reel_id &&
+        cal_pair_valid(p[PAIR]) && cal_duty_valid(p[DUTY]) &&
+        p[CHECK] == checksum(p, CHECK);
+}
+
+static int valid_reel(const cal_reel_t *r)
+{
+    return r->len_k > 0 && r->len_k <= INT16_MAX &&
+           r->ang_k > 0 && r->ang_k <= INT16_MAX &&
+           r->len_c >= INT16_MIN && r->len_c <= INT16_MAX &&
+           r->ang_c >= INT16_MIN && r->ang_c <= INT16_MAX;
+}
+
+static int load_legacy(cal_reel_t *r)
+{
+    const volatile uint32_t *p = cal_flash[0];
+    if (p[0] != LEGACY_MAGIC || !blank(p + 11, CAL_WORDS - 11)) return 0;
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < 10; ++i) sum += p[i];
+    cal_reel_t old = {(int32_t)p[6], (int32_t)p[7], (int32_t)p[8], (int32_t)p[9]};
+    if (p[10] != sum || !valid_reel(&old)) return 0;
+    *r = old; /* JTC1 shared K/C and requested arm are deliberately ignored. */
+    return 1;
+}
+
+int cal_load(cal_reel_t *reel)
+{
+    cal_reset();
+    cal_store = (cal_store_t){.next = 1};
+    legacy_valid = 0;
+    *reel = (cal_reel_t){12371, -355, 2429, -943};
+    for (unsigned i = 0; i < 3; ++i) cal_store.uid[i] = cal_uid[i];
+    if (cal_flash_kb != 1024u || blank(cal_store.uid, 3) ||
+        !(cal_store.uid[0] | cal_store.uid[1] | cal_store.uid[2])) {
+        cal_store.blocked = 1;
+        return 0;
+    }
+    legacy_valid = load_legacy(reel);
+    if (!legacy_valid && !blank(cal_flash[0], CAL_WORDS)) cal_store.blocked = 1;
+    current_reel = *reel;
+    const uint32_t geometry[4] = {(uint32_t)reel->len_k, (uint32_t)reel->len_c,
+                                  (uint32_t)reel->ang_k, (uint32_t)reel->ang_c};
+    cal_store.reel_id = checksum(geometry, 4);
+    for (unsigned slot = 1; slot < CAL_SLOTS; ++slot) {
+        const volatile uint32_t *p = cal_flash[slot];
+        if (blank(p, CAL_WORDS)) continue;
+        if (slot != cal_store.next) cal_store.blocked = 1;
+        cal_store.next = slot + 1;
+        uint32_t profile = p[PROFILE];
+        int previous = profile == PREVIOUS_PROFILE || profile == LINEAR_PROFILE;
+        if (p[MAGIC_I] != MAGIC || (profile != ERASED && profile != CAL_PROFILE && !previous)) {
+            cal_store.blocked = 1;
+            continue;
+        }
+        if (p[SEAL] == ERASED) continue; /* incomplete, never reuse this slot */
+        unsigned arm = p[ARM];
+        /* A valid pre-alignment record still occupies its slot. Never activate
+         * it, copy it across arms, or erase it to make room for this profile. */
+        if (previous && valid_record(slot, arm, profile)) continue;
+        if (!valid_record(slot, arm, CAL_PROFILE)) {
+            cal_store.blocked = 1; /* retain previous good values, signal storage fault */
+            continue;
+        }
+        cal_store.revision[arm - 5] = slot;
+        cal_store.pair[arm - 5] = p[PAIR];
+        cal_store.duty[arm - 5] = p[DUTY];
+    }
+    return !cal_store.blocked && (legacy_valid || cal_store.revision[0] || cal_store.revision[1]);
+}
+
+int cal_read_pair(unsigned arm, uint32_t *pair)
+{
+    if (cal_store.blocked || (arm != 5 && arm != 6)) return 0;
+    unsigned i = arm - 5, slot = cal_store.revision[i];
+    if (!slot) { *pair = 0; return 1; }
+    if (!valid_record(slot, arm, CAL_PROFILE) || cal_flash[slot][DUTY] != cal_store.duty[i]) return 0;
+    *pair = cal_flash[slot][PAIR];
+    return *pair == cal_store.pair[i];
+}
+
+/* The legacy model selection page requests 1011:01 even on first boot.
+ * Revalidate only the selected records. A failed load must not replace live
+ * coefficients or continuously rescan a full sector on each retry. */
+int cal_reload(cal_reel_t *reel, int allow_defaults)
+{
+    uint32_t five, six;
+    if (!cal_read_pair(5, &five) || !cal_read_pair(6, &six)) return 0;
+    if (legacy_valid) {
+        cal_reel_t checked;
+        if (!load_legacy(&checked) || memcmp(&checked, &current_reel, sizeof(checked))) return 0;
+    } else if (!blank(cal_flash[0], CAL_WORDS)) return 0;
+    if (!allow_defaults && !legacy_valid && !five && !six) return 0;
+    *reel = current_reel;
+    return 1;
+}
+
+int cal_append(unsigned arm, uint32_t duty, uint32_t pair)
+{
+    uint32_t previous;
+    if (!cal_pair_valid(pair) || !cal_duty_valid(duty) ||
+        !cal_read_pair(arm, &previous)) return 0;
+    unsigned i = arm - 5;
+    if (previous == pair && duty == cal_store.duty[i]) return 1;
+    if (cal_store.next >= CAL_SLOTS) return 0;
+    unsigned slot = cal_store.next;
+    volatile uint32_t *dst = cal_flash[slot];
+    if (!blank(dst, CAL_WORDS)) { cal_store.blocked = 1; return 0; }
+    uint32_t record[CAL_WORDS] = {MAGIC, CAL_PROFILE, cal_store.uid[0],
+        cal_store.uid[1], cal_store.uid[2], arm, duty, slot, pair, cal_store.reel_id,
+        ERASED, ERASED, ERASED, ERASED, 0, COMMITTED};
+    record[CHECK] = checksum(record, CHECK);
+    for (unsigned w = 0; w < CAL_WORDS; ++w) {
+        if ((record[w] != ERASED && !program_word(dst + w, record[w])) ||
+            dst[w] != record[w]) {
+            cal_store.blocked = 1; /* require recovery scan after uncertain write */
+            return 0;
+        }
+    }
+    if (!valid_record(slot, arm, CAL_PROFILE)) { cal_store.blocked = 1; return 0; }
+    cal_store.next++;
+    cal_store.revision[i] = slot;
+    cal_store.pair[i] = pair;
+    cal_store.duty[i] = duty;
+    return 1;
+}
+
+/* 1010:00 is reserved for the existing reel settings. Never erase or let
+ * generic save create a weight calibration or acknowledge new settings. */
+int cal_save_legacy(const cal_reel_t *reel)
+{
+    if (cal_store.blocked || !valid_reel(reel) ||
+        memcmp(reel, &current_reel, sizeof(*reel)) != 0) return 0;
+    cal_reel_t readback;
+    if (!legacy_valid) {
+        if (!blank(cal_flash[0], CAL_WORDS)) return 0;
+        uint32_t record[11] = {LEGACY_MAGIC, 0x20u, 0, 0x18u, 0, 0,
+            (uint32_t)reel->len_k, (uint32_t)reel->len_c,
+            (uint32_t)reel->ang_k, (uint32_t)reel->ang_c, 0};
+        for (unsigned w = 0; w < 10; ++w) record[10] += record[w];
+        for (unsigned w = 0; w < 11; ++w) {
+            if (!program_word(cal_flash[0] + w, record[w])) {
+                cal_store.blocked = 1;
+                return 0;
+            }
+        }
+    }
+    legacy_valid = load_legacy(&readback);
+    return legacy_valid && !memcmp(reel, &readback, sizeof(*reel));
+}

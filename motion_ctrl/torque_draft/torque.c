@@ -142,6 +142,22 @@ static int bilinear_centi(const int32_t *xpts, uint8_t xn,
     return 0;
 }
 
+int32_t torque_grid_delta(const torque_corr_grid_t *grid, int32_t len_cm, int32_t angle_centi_deg)
+{
+    if (!grid || !grid->delta_centi_t || !grid->len_cm || !grid->angle_centi_deg ||
+        grid->n_ang < 2 || grid->n_len < 2) return 0;
+    int32_t v = 0;
+    /* 表外钳到网格边界取修正，不突然无修正（高角度修正量大） */
+    if (len_cm < grid->len_cm[0]) len_cm = grid->len_cm[0];
+    if (len_cm > grid->len_cm[grid->n_len - 1]) len_cm = grid->len_cm[grid->n_len - 1];
+    if (angle_centi_deg < grid->angle_centi_deg[0]) angle_centi_deg = grid->angle_centi_deg[0];
+    if (angle_centi_deg > grid->angle_centi_deg[grid->n_ang - 1])
+        angle_centi_deg = grid->angle_centi_deg[grid->n_ang - 1];
+    if (bilinear_centi(grid->len_cm, grid->n_len, grid->angle_centi_deg, grid->n_ang,
+                       grid->delta_centi_t, len_cm, angle_centi_deg, &v) != 0) return 0;
+    return v;
+}
+
 int32_t torque_apply_corr(const torque_cal_t *cal,
                           const torque_corr_grid_t *grid,
                           int32_t weight_centi_t,
@@ -150,25 +166,10 @@ int32_t torque_apply_corr(const torque_cal_t *cal,
     int32_t w = weight_centi_t;
     if (cal && cal->k_scale_permille > 0) w = (int32_t)(((int64_t)w * cal->k_scale_permille) / 1000);
     w += (cal ? cal->corr_centi_t : 0);
-    if (!grid || !grid->delta_centi_t || grid->n_ang < 2 || grid->n_len < 2)
-        return w;
-    /* 网格按臂长行 × 角度列存放（与额定表同一布局）；表外不补，只用常数项 */
-    int32_t v = 0;
-    /* 表外钳到网格边界取修正，不突然无修正（高角度修正量大） */
-    if (len_cm < grid->len_cm[0]) len_cm = grid->len_cm[0];
-    if (len_cm > grid->len_cm[grid->n_len - 1]) len_cm = grid->len_cm[grid->n_len - 1];
-    if (angle_centi_deg < grid->angle_centi_deg[0]) angle_centi_deg = grid->angle_centi_deg[0];
-    if (angle_centi_deg > grid->angle_centi_deg[grid->n_ang - 1])
-        angle_centi_deg = grid->angle_centi_deg[grid->n_ang - 1];
-    if (bilinear_centi(grid->len_cm, grid->n_len,
-                       grid->angle_centi_deg, grid->n_ang,
-                       grid->delta_centi_t,
-                       len_cm, angle_centi_deg, &v) == 0) {
-        int32_t grid_scale = (cal && cal->corr_grid_scale_permille > 0)
-            ? cal->corr_grid_scale_permille : 1000;
-        w += (int32_t)(((int64_t)v * grid_scale) / 1000);
-    }
-    return w;
+    int32_t v = torque_grid_delta(grid, len_cm, angle_centi_deg);
+    int32_t grid_scale = (cal && cal->corr_grid_scale_permille > 0)
+        ? cal->corr_grid_scale_permille : 1000;
+    return w + (int32_t)(((int64_t)v * grid_scale) / 1000);
 }
 
 /* 某一臂长行内有效额定（非 0）的幅度范围；无有效值返回 -1 */
@@ -358,8 +359,10 @@ void torque_fill_298(uint8_t d[8], const torque_out_t *out)
     d[1] = (uint8_t)((out->rated_centi_t >> 8) & 0xFFu);
     d[2] = (uint8_t)(out->weight_corr_centi_t & 0xFFu);
     d[3] = (uint8_t)((out->weight_corr_centi_t >> 8) & 0xFFu);
-    d[4] = (uint8_t)(out->pct_x100 & 0xFFu);
-    d[5] = (uint8_t)((out->pct_x100 >> 8) & 0xFFu);
+    /* The screen decodes an unsigned 16-bit percent. Do not wrap 655.36% to zero. */
+    uint32_t pct = out->pct_x100 > UINT16_MAX ? UINT16_MAX : out->pct_x100;
+    d[4] = (uint8_t)(pct & 0xFFu);
+    d[5] = (uint8_t)(pct >> 8);
     d[6] = (uint8_t)(out->weight_centi_t & 0xFFu);
     d[7] = (uint8_t)((out->weight_centi_t >> 8) & 0xFFu);
 }
@@ -418,7 +421,10 @@ int main(void)
         rc = torque_rated_centi_t(&t, 1250, 750, &rv);
         printf("rated(1250,750)=%d expect 200 rc=%d\n", rv, rc);
         if (rc != TORQUE_OK || rv != 200) fails++;
-        rc = torque_rated_centi_t(&t, 2000, 750, &rv); /* 表外 */
+        rc = torque_rated_centi_t(&t, 2000, 750, &rv); /* 臂长按边界钳位 */
+        printf("rated length clamp rc=%d value=%d expect 250\n", rc, rv);
+        if (rc != TORQUE_OK || rv != 250) fails++;
+        rc = torque_rated_centi_t(&t, 1250, 1200, &rv); /* 幅度超过表尾 */
         printf("rated out-of-range rc=%d expect %d\n", rc, TORQUE_ERR_OUT_OF_RANGE);
         if (rc != TORQUE_ERR_OUT_OF_RANGE) fails++;
     }

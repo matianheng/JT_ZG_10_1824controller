@@ -122,6 +122,9 @@ int torque_weight_centi_t(const torque_cal_t *cal,
                           int32_t len_cm, int32_t angle_centi_deg,
                           int32_t amp_cm, int32_t *weight_centi_t);
 
+/* 双线性插值，边界钳位，返回未乘比例的修正量（0.01 t）。 */
+int32_t torque_grid_delta(const torque_corr_grid_t *grid, int32_t len_cm, int32_t angle_centi_deg);
+
 /* 实验修正：W_final = W + corr_const + ΔW(L, θ) 查表插值。 */
 int32_t torque_apply_corr(const torque_cal_t *cal,
                           const torque_corr_grid_t *grid,
