@@ -23,7 +23,7 @@ for opt in 0 2; do
     if [ -n "${android:-}" ]; then
         src="$android/app/src/main/java/com/hndl/ui/activity"
         javac --release 8 -encoding UTF-8 -Xlint:all -Werror -classpath "$out" -d "$out" \
-            "$src/ModelLink.java" "$src/CalibrationLink.java" "$src/CalibrationFit.java" \
+            "$src/StructureTemplate.java" "$src/ModelLink.java" "$src/CalibrationLink.java" "$src/CalibrationFit.java" \
             "$android/tests/calibration/CalibrationIntegration.java"
         java -ea -cp "$out" com.hndl.ui.activity.CalibrationIntegration "$out/bridge"
     else

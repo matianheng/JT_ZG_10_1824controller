@@ -545,12 +545,11 @@ _Static_assert(sizeof(kCorr5Delta) / sizeof(kCorr5Delta[0]) ==
 /* 力臂 l=AB·sin∠ABC：BC 由 C 点坐标推算（假定 C 相对铰点 A：
  * 前180cm、下80cm，AC=197cm（C/E 推算）；待卷尺实测后改这两个数）。
  * AB=490cm。定点：坐标 cm，sin 由叉积/边长得。 */
-static int32_t lever_jtc12(int32_t ang_cdeg)
+static int32_t cylinder_lever(int32_t ang_cdeg, int32_t ab, int32_t cx, int32_t cy)
 {
     /* B 点：A + AB·(cosθ,sinθ)，用 torque 几何函数取 cm 分量 */
-    int32_t bx = torque_amplitude_cm(490, ang_cdeg, 0);
-    int32_t by = torque_height_cm(490, ang_cdeg, 0);
-    int32_t cx = 180, cy = -80;
+    int32_t bx = torque_amplitude_cm(ab, ang_cdeg, 0);
+    int32_t by = torque_height_cm(ab, ang_cdeg, 0);
     int32_t dx = bx - cx, dy = by - cy;
     /* BC 长（cm）整数开方 */
     int64_t bc2 = (int64_t)dx * dx + (int64_t)dy * dy;
@@ -561,6 +560,11 @@ static int32_t lever_jtc12(int32_t ang_cdeg)
     if (cross < 0) cross = -cross;
     return (int32_t)(cross * 10 / bc); /* cm→mm */
 }
+static int32_t lever_jtc12(int32_t ang_cdeg)
+{
+    return cylinder_lever(ang_cdeg, 490, 180, -80);
+}
+
 /* 臂自重力矩 M_boom=臂重×CG_X·cosθ（0.01t·m）；臂重暂用基本臂
  * JTC12H6C-1 4.809t，CG_X 按五臂表插值（cm）。伸长总重原表空白，近似。 */
 static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
@@ -1165,8 +1169,8 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     (void)sub;
 }
 /* 2026-12-24 结构表。仅用于20D4台架原始含钩重试算，不进入运行/保护。
- * 共用现有B/C/E铰点近似；无各节伸出规律，按臂长插值总重心X。
- * H6B仅有首末点。H5C-1只接受五节。超表范围保留原始采集，不外推。 */
+ * 按各车型B/C/E近似；无各节伸出规律，按臂长插值总重心X。
+ * H6B和JTC10H5B仅有首末点。H5C-1只接受五节。超表范围保留原始采集，不外推。 */
 typedef struct { int32_t cm, cg_mm; } boom_point_t;
 static int32_t draft_moment(const boom_point_t *p, unsigned n, int32_t kg,
                             int32_t len, int32_t angle)
@@ -1201,14 +1205,31 @@ static int32_t h5c_five(int32_t len, int32_t angle)
     return draft_moment(p, 6, 4446, len, angle);
 }
 
+/* JTC10H5B 台架假设：E 已带坐标符号。D、重心Y方向待图纸核对。 */
+static int32_t lever_jtc10h5b(int32_t angle)
+{
+    return cylinder_lever(angle, 461, 170, -75);
+}
+
+static int32_t jtc10h5b_five(int32_t len, int32_t angle)
+{
+    static const boom_point_t p[] = {{870,4367},{3400,12271}};
+    return draft_moment(p, 2, 3762, len, angle);
+}
+
 static int32_t trial_weight(unsigned profile, unsigned count, const uint32_t *w)
 {
     if (w[15] > 8000 || w[14] > 4000 || (profile != 1 && w[13] != 5))
         return INT32_MIN;
     torque_boom_fn_t boom = profile == 1 ? (w[13] == 5 ? h6b_five : h6b_six) : h5c_five;
+    torque_lever_fn_t lever = lever_jtc12;
+    if (profile == 4) {
+        boom = jtc10h5b_five;
+        lever = lever_jtc10h5b;
+    }
     torque_cal_t cal = {.cyl_a1_mm2 = w[11]*count, .cyl_a2_mm2 = w[12]*count};
     int32_t weight;
-    return torque_weight_centi_t(&cal, lever_jtc12, boom, (uint16_t)w[17],
+    return torque_weight_centi_t(&cal, lever, boom, (uint16_t)w[17],
             (uint16_t)(w[17]>>16), w[14], w[15], 0, &weight) == TORQUE_OK ?
             weight : INT32_MIN;
 }
@@ -1218,7 +1239,7 @@ static int32_t trial_weight(unsigned profile, unsigned count, const uint32_t *w)
  * Writes 0..6: nonce, model, bore|rod<<16, cylinders, nine outputs (LE bytes).
  * Reads 7..19: UID, active family, areas, section, length, angle, ADC, pressure,
  * signed N, CRC32 of words 0..18. With profile in word 3 bits 8..31
- * (1 H6B, 2 H5C simplified, 3 H5C normal), sub19 is trial 0.01t or INT32_MIN,
+ * (1 H6B, 2 H5C simplified, 3 H5C normal, 4 JTC10H5B), sub19 is trial 0.01t or INT32_MIN,
  * sub20 CRC covers 0..19. Single ordered transaction, no Flash writes. */
 static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t *reply)
 {
@@ -1238,10 +1259,11 @@ static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t
     unsigned end = profile ? 20u : 19u;
     if (sub == 6) {
         unsigned bore = w[2] & 65535u, rod = w[2] >> 16;
+        static const uint16_t sizes[][2] = {{0,0},{210,170},{200,160},{210,160},{180,150}};
         if (w[1] < 101 || w[1] > 999999 || !rod || rod >= bore || bore > 500 ||
-            !count || count > 4 || w[6] > 255 || profile > 3 ||
-            (profile && (bore != (profile == 2 ? 200u : 210u) ||
-                         rod != (profile == 1 ? 170u : 160u)))) return 0x06090030u;
+            !count || count > 4 || w[6] > 255 || profile >= sizeof sizes / sizeof sizes[0] ||
+            (profile && (bore != sizes[profile][0] || rod != sizes[profile][1])))
+            return 0x06090030u;
         uint64_t seen = 0;
         for (unsigned i = 0; i < 9; ++i) {
             unsigned p = (w[4+i/4] >> (8*(i%4))) & 255u;
