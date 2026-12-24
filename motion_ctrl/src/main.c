@@ -409,7 +409,7 @@ static uint8_t  g_hb_stop_sent = 0;       /* STOP 心跳已发过 */
 static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 10=100ms */
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
-static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
+static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6C-1; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
 static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
@@ -562,7 +562,7 @@ static int32_t lever_jtc12(int32_t ang_cdeg)
     return (int32_t)(cross * 10 / bc); /* cm→mm */
 }
 /* 臂自重力矩 M_boom=臂重×CG_X·cosθ（0.01t·m）；臂重暂用基本臂
- * 475.6(0.01t)，CG_X 按五臂表插值（cm）。伸长总重原表空白，近似。 */
+ * JTC12H6C-1 4.809t，CG_X 按五臂表插值（cm）。伸长总重原表空白，近似。 */
 static int32_t boom_jtc12(int32_t len_cm, int32_t ang_cdeg)
 {
     static const int32_t cg_len[6] = {880, 1379, 1878, 2378, 2877, 3376};
@@ -1164,14 +1164,65 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     }
     (void)sub;
 }
+/* 2026-12-24 结构表。仅用于20D4台架原始含钩重试算，不进入运行/保护。
+ * 共用现有B/C/E铰点近似；无各节伸出规律，按臂长插值总重心X。
+ * H6B仅有首末点。H5C-1只接受五节。超表范围保留原始采集，不外推。 */
+typedef struct { int32_t cm, cg_mm; } boom_point_t;
+static int32_t draft_moment(const boom_point_t *p, unsigned n, int32_t kg,
+                            int32_t len, int32_t angle)
+{
+    if (len < p[0].cm || len > p[n-1].cm) return -1;
+    for (unsigned i = 1; i < n; i++) {
+        if (len > p[i].cm) continue;
+        int32_t x = p[i-1].cg_mm + (int64_t)(len-p[i-1].cm) *
+                    (p[i].cg_mm-p[i-1].cg_mm)/(p[i].cm-p[i-1].cm);
+        /* 同比例余弦投影，输入输出均为mm；kg·mm / 10000 = 0.01t·m */
+        return (int32_t)((int64_t)kg * torque_amplitude_cm(x, angle, 0) / 10000);
+    }
+    return -1;
+}
+
+static int32_t h6b_five(int32_t len, int32_t angle)
+{
+    static const boom_point_t p[] = {{880,4460},{3376,14800}};
+    return draft_moment(p, 2, 4756, len, angle);
+}
+
+static int32_t h6b_six(int32_t len, int32_t angle)
+{
+    static const boom_point_t p[] = {{880,4460},{4000,15410}};
+    return draft_moment(p, 2, 4756, len, angle);
+}
+
+static int32_t h5c_five(int32_t len, int32_t angle)
+{
+    static const boom_point_t p[] = {{890,4555},{1412,6494},{1934,8485},
+                                    {2456,10398},{2978,12305},{3500,14176}};
+    return draft_moment(p, 6, 4446, len, angle);
+}
+
+static int32_t trial_weight(unsigned profile, unsigned count, const uint32_t *w)
+{
+    if (w[15] > 8000 || w[14] > 4000 || (profile != 1 && w[13] != 5))
+        return INT32_MIN;
+    torque_boom_fn_t boom = profile == 1 ? (w[13] == 5 ? h6b_five : h6b_six) : h5c_five;
+    torque_cal_t cal = {.cyl_a1_mm2 = w[11]*count, .cyl_a2_mm2 = w[12]*count};
+    int32_t weight;
+    return torque_weight_centi_t(&cal, lever_jtc12, boom, (uint16_t)w[17],
+            (uint16_t)(w[17]>>16), w[14], w[15], 0, &weight) == TORQUE_OK ?
+            weight : INT32_MIN;
+}
+
 /* 20D4: diagnostic snapshot only. This object never changes the active harness,
  * rated chart, calibration or GPIO. Pin numbers are one-based kPins, zero unknown.
  * Writes 0..6: nonce, model, bore|rod<<16, cylinders, nine outputs (LE bytes).
  * Reads 7..19: UID, active family, areas, section, length, angle, ADC, pressure,
- * signed N, CRC32 of words 0..18. Single ordered transaction, no Flash writes. */
+ * signed N, CRC32 of words 0..18. With profile in word 3 bits 8..31
+ * (1 H6B, 2 H5C simplified, 3 H5C normal), sub19 is trial 0.01t or INT32_MIN,
+ * sub20 CRC covers 0..19. Single ordered transaction, no Flash writes. */
 static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t *reply)
 {
-    static uint32_t w[20], start;
+    static uint32_t w[21], start;
     static unsigned next;
     if (cmd == 0x23 && sub == 0 && value) {
         next = 0;
@@ -1183,10 +1234,14 @@ static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t
     }
     next = 0;
     if (sub < 7) w[sub] = value;
+    unsigned profile = w[3] >> 8, count = w[3] & 255u;
+    unsigned end = profile ? 20u : 19u;
     if (sub == 6) {
         unsigned bore = w[2] & 65535u, rod = w[2] >> 16;
         if (w[1] < 101 || w[1] > 999999 || !rod || rod >= bore || bore > 500 ||
-            !w[3] || w[3] > 4 || w[6] > 255) return 0x06090030u;
+            !count || count > 4 || w[6] > 255 || profile > 3 ||
+            (profile && (bore != (profile == 2 ? 200u : 210u) ||
+                         rod != (profile == 1 ? 170u : 160u)))) return 0x06090030u;
         uint64_t seen = 0;
         for (unsigned i = 0; i < 9; ++i) {
             unsigned p = (w[4+i/4] >> (8*(i%4))) & 255u;
@@ -1210,12 +1265,13 @@ static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t
         w[16] = g_p1_raw | ((uint32_t)g_p2_raw << 16);
         w[17] = g_p1_001mpa | ((uint32_t)g_p2_001mpa << 16);
         int64_t net = (int64_t)g_p1_001mpa*w[11] - (int64_t)g_p2_001mpa*w[12];
-        w[18] = (uint32_t)(net*w[3]/100);
-        w[19] = 0;
-        for (unsigned i = 0; i < 19; ++i) w[19] = cal_crc_word(w[19], w[i]);
+        w[18] = (uint32_t)(net*count/100);
+        if (profile) w[19] = (uint32_t)trial_weight(profile, count, w);
+        w[end] = 0;
+        for (unsigned i = 0; i < end; ++i) w[end] = cal_crc_word(w[end], w[i]);
     }
     *reply = w[sub];
-    if (sub < 19) next = sub + 1u;
+    if (sub < end) next = sub + 1u;
     return 0;
 }
 
