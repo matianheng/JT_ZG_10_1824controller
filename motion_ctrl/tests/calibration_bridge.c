@@ -84,6 +84,20 @@ int main(void)
 {
     blank_flash();
     boot();
+    uint8_t read_section[8] = {0x4F,0x28,0x20,1};
+    uint8_t write_section[8] = {0x2F,0x28,0x20,1,1};
+    for (unsigned state = 1; state <= 5; state += 2) {
+        g_sec_state = state;
+        answered = 0;
+        sdo_handle(write_section);
+        assert(answered && answer[0] == 0x80 && answer[4] == 2 && g_sec_state == state);
+        answered = 0;
+        sdo_handle(read_section);
+        assert(answered);
+        if (state == 1) assert(answer[0] == 0x80 && answer[4] == 0x22 && answer[7] == 8);
+        else assert(answer[0] == 0x60 && answer[4] == (state == 3));
+    }
+    boot();
     check_pressure_pdos();
     check_alarm();
     boot();

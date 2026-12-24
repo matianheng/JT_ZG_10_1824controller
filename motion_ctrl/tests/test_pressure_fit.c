@@ -6,6 +6,29 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void test_section(void)
+{
+    uint32_t t = UINT32_MAX - 80u;
+    assert(section_sample(3615, 4064, 1, t) == 1);
+    assert(section_sample(3615, 4064, 1, t+=50) == 1);
+    assert(section_sample(3615, 4064, 1, t+=50) == 5);
+    assert(section_sample(3615, 3900, 1, t+=50) == 1);
+    assert(section_sample(3615, 3901, 1, t+=50) == 1);
+    assert(section_sample(4063, 0, 1, t+=50) == 1);
+    assert(section_sample(4063, 0, 1, t+=50) == 1);
+    assert(section_sample(4063, 0, 1, t+=50) == 3);
+    assert(section_sample(4063, 0, 0, t+=50) == 1);
+    for (int i = 0; i < 4; i++) {
+        assert(section_sample(4063, 0, 1, t+=150) == 1);
+    }
+    const uint16_t bad[][2] = {{0,0},{4063,4064},{3900,0},{3900,4064},
+        {4063,2049},{4063,3900},{3615,2049},{4096,0},{0,65535}};
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+        for (int n = 0; n < 4; n++)
+            assert(section_sample(bad[i][0],bad[i][1],1,t+=50) == 1);
+    puts("section debounce, conflict, ADC timeout, rollover: PASS");
+}
+
 static void test_pressure(void)
 {
     const uint16_t *cal[2] = {kP1CalRaw, kP2CalRaw};
@@ -272,6 +295,7 @@ int main(void)
 {
     test_pressure();
     test_muse_baseline();
+    test_section();
     test_pushrod_exclusion();
     test_display_thresholds();
     test_pressure_recovery();

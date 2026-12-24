@@ -410,7 +410,6 @@ static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
 static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6B-I; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
-static uint32_t g_boom_sec = 0u;          /* 臂节（0=五节，1=六节）：由推杆到位DI实测决定，不靠默认值 */
 static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
@@ -705,7 +704,7 @@ static void adc_init(void)
     }
 }
 
-static uint16_t adc_read(uint32_t base, uint8_t ch)
+static uint16_t adc_checked(uint32_t base, uint8_t ch, int *valid)
 {
     /* 每通道连转两次、弃第一次：消除通道切换后的采样电容残留（鬼影） */
     uint16_t v = 0;
@@ -714,11 +713,17 @@ static uint16_t adc_read(uint32_t base, uint8_t ch)
         ADC_SQR3(base) = ch;
         ADC_CR2(base) |= (1u << 30);  /* SWSTART */
         while ((ADC_SR(base) & (1u << 1)) == 0) {  /* EOC */
-            if (--guard == 0) return 0;
+            if (--guard == 0) { *valid = 0; return 0; }
         }
         v = (uint16_t)(ADC_DR(base) & 0xFFFu);
     }
     return v;
+}
+
+static uint16_t adc_read(uint32_t base, uint8_t ch)
+{
+    int valid = 1;
+    return adc_checked(base, ch, &valid);
 }
 
 static void can_init_250k(void)
@@ -1136,7 +1141,11 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2010u: if (sub != 1) return 0; *val = g_duty; *writable = 1; return 1;
     case 0x2011u: if (sub != 1) return 0; *val = g_struct; *writable = 1; return 1;
     case 0x2022u: if (sub != 1) return 0; *val = g_vehicle; *writable = 1; return 1;
-    case 0x2028u: if (sub != 1) return 0; *val = g_boom_sec; *writable = 1; return 1; /* 屏用子索引1 */
+    case 0x2028u:
+        if (sub != 1) return 0;
+        *val = g_sec_state == 3u;
+        *writable = 0;
+        return 1;
     default: return 0;
     }
 }
@@ -1151,7 +1160,6 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     case 0x2010u: if (g_duty != val) { g_duty = val; calibration_apply(); } break;
     case 0x2011u: if (g_struct != val) { g_struct = val; calibration_apply(); } break;
     case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; calibration_apply(); } break;
-    case 0x2028u: g_boom_sec = val & 1u; cal_reset(); break;
     default: break;
     }
     (void)sub;
@@ -1244,6 +1252,10 @@ static void sdo_handle(const uint8_t d[8])
         return;
     }
     if (cmd == 0x43u || cmd == 0x4Fu) {  /* 读：4字节或1字节（安卓车型页用0x4F） */
+        if (idx == 0x2028u && sub == 1 && g_sec_state != 3 && g_sec_state != 5) {
+            sdo_abort(idx, sub, 0x08000022u);
+            return;
+        }
         uint32_t val = 0; int wr = 0;
         if (!sdo_lookup(idx, sub, &val, &wr)) { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
         uint8_t r[4] = {(uint8_t)(val & 0xFFu), (uint8_t)((val >> 8) & 0xFFu),
@@ -1385,15 +1397,40 @@ static void matrix_sweep(void)
 }
 
 /* ---- 读一个 DI 通道原始值（动作模式下每 50ms 调用） ---- */
-static uint16_t di_read(int slot, int ch_idx)
+static uint16_t di_checked(int slot, int ch_idx, int *valid)
 {
     mux_select((uint8_t)slot);
     delay_us(1000);
     uint32_t acc = 0;
     for (int i = 0; i < 2; i++) {
-        acc += adc_read(kChans[ch_idx].adc, kChans[ch_idx].ch);
+        acc += adc_checked(kChans[ch_idx].adc, kChans[ch_idx].ch, valid);
     }
     return (uint16_t)(acc / 2u);
+}
+
+static uint16_t di_read(int slot, int ch_idx)
+{
+    int valid = 1;
+    return di_checked(slot, ch_idx, &valid);
+}
+
+/* 只判到位，不驱动推杆。伸端五节时有约3615残压；
+ * 缩端2049..3900保留为不确定，不能因提高门槛而误放行六节。 */
+static uint8_t section_sample(uint16_t ext, uint16_t ret, int valid, uint32_t now)
+{
+    static uint8_t candidate, count;
+    static uint32_t last;
+    uint8_t state = 1;
+    if (valid && ext <= 4095u && ret <= 4095u) {
+        if (ext > 3900u && ret <= 2048u) state = 3;
+        if (ret > 3900u && ext < 3900u) state = 5;
+    }
+    if (state == 1 || state != candidate || now - last > 100u) count = 0;
+    candidate = state;
+    last = now;
+    if (state == 1) return 1;
+    if (count < 3) ++count;
+    return count == 3 ? state : 1;
 }
 
 /* ================= 动作主程序 =================
@@ -1475,17 +1512,10 @@ int main(void)
             di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
             uint16_t r1 = di_read(P1_SLOT, P1_CH);
             uint16_t r2 = di_read(P2_SLOT, P2_CH);
-            /* 臂节按推杆到位开关实测: 伸到位(槽1路8>3900)=六节,
-               缩到位(槽6路8>2048)=五节, 皆无/皆有=切换中 */
-            {
-                uint16_t ext_raw = di_read(DI_PSH_EXT_SLOT, DI_PSH_EXT_CH);
-                uint16_t ret_raw = di_read(DI_PSH_RET_SLOT, DI_PSH_RET_CH);
-                int ext_on = ext_raw > 3900u;
-                int ret_on = ret_raw > DI_HIGH_RAW;
-                if (ext_on && !ret_on) { g_boom_sec = 1u; g_sec_state = 0x03u; }
-                else if (ret_on && !ext_on) { g_boom_sec = 0u; g_sec_state = 0x05u; }
-                else g_sec_state = 0x01u;
-            }
+            int valid = 1;
+            uint16_t ext = di_checked(DI_PSH_EXT_SLOT, DI_PSH_EXT_CH, &valid);
+            uint16_t ret = di_checked(DI_PSH_RET_SLOT, DI_PSH_RET_CH, &valid);
+            g_sec_state = section_sample(ext, ret, valid, ms);
             pressure_update(r1, r2);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
