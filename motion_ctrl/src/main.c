@@ -1170,7 +1170,8 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
 }
 /* 2026-12-24 结构表。仅用于20D4台架原始含钩重试算，不进入运行/保护。
  * 按各车型B/C/E近似；无各节伸出规律，按臂长插值总重心X。
- * H6B和JTC10H5B仅有首末点。H5C-1只接受五节。超表范围保留原始采集，不外推。 */
+ * 按第3页整臂重量与重心X取矩，未填的重量沿用首行，不累加第4页节重。
+ * 只在已确认的节点之间插值，超表范围保留原始采集，不外推。 */
 typedef struct { int32_t cm, cg_mm; } boom_point_t;
 static int32_t draft_moment(const boom_point_t *p, unsigned n, int32_t kg,
                             int32_t len, int32_t angle)
@@ -1188,21 +1189,23 @@ static int32_t draft_moment(const boom_point_t *p, unsigned n, int32_t kg,
 
 static int32_t h6b_five(int32_t len, int32_t angle)
 {
-    static const boom_point_t p[] = {{880,4460},{3376,14800}};
-    return draft_moment(p, 2, 4756, len, angle);
+    static const boom_point_t p[] = {{880,4460},{1379,6580},{1878,8690},
+                                     {2378,10790},{2877,12900},{3376,14800}};
+    return draft_moment(p, sizeof p / sizeof p[0], 4756, len, angle);
 }
 
 static int32_t h6b_six(int32_t len, int32_t angle)
 {
-    static const boom_point_t p[] = {{880,4460},{4000,15410}};
-    return draft_moment(p, 2, 4756, len, angle);
+    static const boom_point_t p[] = {{880,4460},{1504,6700},{2128,8930},
+                                     {2752,11160},{3376,13380},{4000,15410}};
+    return draft_moment(p, sizeof p / sizeof p[0], 4756, len, angle);
 }
 
 static int32_t h5c_five(int32_t len, int32_t angle)
 {
     static const boom_point_t p[] = {{890,4555},{1412,6494},{1934,8485},
                                     {2456,10398},{2978,12305},{3500,14176}};
-    return draft_moment(p, 6, 4446, len, angle);
+    return draft_moment(p, sizeof p / sizeof p[0], 4446, len, angle);
 }
 
 /* JTC10H5B 台架假设：E 已带坐标符号。D、重心Y方向待图纸核对。 */
@@ -1213,8 +1216,10 @@ static int32_t lever_jtc10h5b(int32_t angle)
 
 static int32_t jtc10h5b_five(int32_t len, int32_t angle)
 {
-    static const boom_point_t p[] = {{870,4367},{3400,12271}};
-    return draft_moment(p, 2, 3762, len, angle);
+    /* 23.88 m 对应的 9.099 存疑，暂跨 18.82..28.94 m 插值。 */
+    static const boom_point_t p[] = {{870,4367},{1376,5928},{1882,7514},
+                                     {2894,10685},{3400,12271}};
+    return draft_moment(p, sizeof p / sizeof p[0], 3762, len, angle);
 }
 
 static int32_t trial_weight(unsigned profile, unsigned count, const uint32_t *w)
@@ -1240,6 +1245,8 @@ static int32_t trial_weight(unsigned profile, unsigned count, const uint32_t *w)
  * Reads 7..19: UID, active family, areas, section, length, angle, ADC, pressure,
  * signed N, CRC32 of words 0..18. With profile in word 3 bits 8..31
  * (1 H6B, 2 H5C simplified, 3 H5C normal, 4 JTC10H5B), sub19 is trial 0.01t or INT32_MIN,
+ * bit16 of word3 requests the revised H6B/10H5B curves. Earlier controllers
+ * reject this bit rather than returning endpoint estimates as revised data.
  * sub20 CRC covers 0..19. Single ordered transaction, no Flash writes. */
 static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t *reply)
 {
@@ -1256,13 +1263,14 @@ static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t
     next = 0;
     if (sub < 7) w[sub] = value;
     unsigned profile = w[3] >> 8, count = w[3] & 255u;
+    if (profile == 0x101u || profile == 0x104u) profile &= 255u;
     unsigned end = profile ? 20u : 19u;
     if (sub == 6) {
         unsigned bore = w[2] & 65535u, rod = w[2] >> 16;
         static const uint16_t sizes[][2] = {{0,0},{210,170},{200,160},{210,160},{180,150}};
         if (w[1] < 101 || w[1] > 999999 || !rod || rod >= bore || bore > 500 ||
             !count || count > 4 || w[6] > 255 || profile >= sizeof sizes / sizeof sizes[0] ||
-            (profile && (bore != sizes[profile][0] || rod != sizes[profile][1])))
+            (profile && (count != 1 || bore != sizes[profile][0] || rod != sizes[profile][1])))
             return 0x06090030u;
         uint64_t seen = 0;
         for (unsigned i = 0; i < 9; ++i) {

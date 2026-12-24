@@ -291,8 +291,35 @@ static void test_direction(void)
     assert(smooth_weight(100, 180) == 110 && smooth_weight(100, 20) == 90);
 }
 
+/* Spot-check the transcribed whole-boom curves independently of the SDO layer. */
+static void test_trial_cg(void)
+{
+    const int five[][2] = {{880,4460},{1379,6580},{1878,8690},{2378,10790},{2877,12900},{3376,14800}};
+    const int six[][2] = {{880,4460},{1504,6700},{2128,8930},{2752,11160},{3376,13380},{4000,15410}};
+    const int ten[][2] = {{870,4367},{1376,5928},{1882,7514},{2894,10685},{3400,12271}};
+    for (unsigned i = 0; i < sizeof five / sizeof five[0]; ++i)
+        assert(h6b_five(five[i][0],0) == 4756*five[i][1]/10000);
+    for (unsigned i = 0; i < sizeof six / sizeof six[0]; ++i)
+        assert(h6b_six(six[i][0],0) == 4756*six[i][1]/10000);
+    for (unsigned i = 0; i < sizeof ten / sizeof ten[0]; ++i)
+        assert(jtc10h5b_five(ten[i][0],0) == 3762*ten[i][1]/10000);
+    assert(h6b_five(3376,60*100) > h6b_six(3376,60*100));
+    assert(h6b_five(879,0) == -1 && h6b_five(3377,0) == -1);
+    assert(h6b_six(879,0) == -1 && h6b_six(4001,0) == -1);
+    assert(jtc10h5b_five(869,0) == -1 && jtc10h5b_five(3401,0) == -1);
+    assert(jtc10h5b_five(2388,0) == 3762*((7514+10685)/2)/10000);
+    for (int len = 881; len <= 4000; ++len) {
+        assert(h6b_six(len,0) >= h6b_six(len-1,0));
+        if (len <= 3376) assert(h6b_five(len,0) >= h6b_five(len-1,0));
+    }
+    for (int len = 871; len <= 3400; ++len)
+        assert(jtc10h5b_five(len,0) >= jtc10h5b_five(len-1,0));
+    puts("whole-boom CG: 17 knots, domains, interpolation, arm isolation and monotonicity: PASS");
+}
+
 int main(void)
 {
+    test_trial_cg();
     test_pressure();
     test_muse_baseline();
     test_section();
