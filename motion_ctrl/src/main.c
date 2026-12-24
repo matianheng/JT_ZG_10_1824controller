@@ -184,7 +184,11 @@
  */
 #include <stdint.h>
 #include "torque.h"
-#include "calibration.h"
+#include "calibration_store.h"
+/* Rounded mm², pi/4 scaled by 10^9. JTC12 bore/rod in mm. */
+#define AREA_MM2(d,r) ((((d)*(d)-(r)*(r))*785398163ull+500000000ull)/1000000000ull)
+#define JTC_BORE 210u
+#define JTC_ROD 160u
 #include "rated_jtc12.h"
 
 #define REG32(a) (*(volatile uint32_t *)(a))
@@ -434,12 +438,12 @@ static int g_torque_ok = 0;
 /* Muse 3a48e3a: 1 means 1 per mille. Zero is the legacy full-scale fallback.
  * The commissioning channel writes only K/C, never the grid multiplier. */
 static torque_cal_t kTorqueCal = {
-    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530, /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
+    .cyl_a1_mm2 = AREA_MM2(JTC_BORE,0), .cyl_a2_mm2 = AREA_MM2(JTC_BORE,JTC_ROD), /* JTC12 活塞21/杆16cm，2026-12-10 结构表为准 */
     .hook_centi_t = 20 /* 钩重0.2t，用户2026-12-09确认 */, .k_scale_permille = CAL_DEFAULT_6_K, .corr_centi_t = CAL_DEFAULT_6_C, .corr_grid_scale_permille = 1,
     .hinge_d_cm = -150, .hinge_h0_cm = 273 /* 厂家19点 H-Lsinθ=2.73m */, .cut_enable = 0,
 };
 static torque_cal_t kTorqueCal5 = {
-    .cyl_a1_mm2 = 34636, .cyl_a2_mm2 = 14530,
+    .cyl_a1_mm2 = AREA_MM2(JTC_BORE,0), .cyl_a2_mm2 = AREA_MM2(JTC_BORE,JTC_ROD),
     .hook_centi_t = 20, .k_scale_permille = CAL_DEFAULT_5_K, .corr_centi_t = CAL_DEFAULT_5_C,
     .corr_grid_scale_permille = 1,
     .hinge_d_cm = -150, .hinge_h0_cm = 273, .cut_enable = 0,
@@ -1152,6 +1156,61 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
     }
     (void)sub;
 }
+/* 20D4: diagnostic snapshot only. This object never changes the active harness,
+ * rated chart, calibration or GPIO. Pin numbers are one-based kPins, zero unknown.
+ * Writes 0..6: nonce, model, bore|rod<<16, cylinders, nine outputs (LE bytes).
+ * Reads 7..19: UID, active family, areas, section, length, angle, ADC, pressure,
+ * signed N, CRC32 of words 0..18. Single ordered transaction, no Flash writes. */
+static uint32_t model_request(uint8_t cmd, uint8_t sub, uint32_t value, uint32_t *reply)
+{
+    static uint32_t w[20], start;
+    static unsigned next;
+    if (cmd == 0x23 && sub == 0 && value) {
+        next = 0;
+        start = g_ms_acc;
+    } else if (!next || next != sub || g_ms_acc - start > 4500u ||
+               cmd != (sub < 7 ? 0x23 : 0x43)) {
+        next = 0;
+        return 0x08000022u;
+    }
+    next = 0;
+    if (sub < 7) w[sub] = value;
+    if (sub == 6) {
+        unsigned bore = w[2] & 65535u, rod = w[2] >> 16;
+        if (w[1] < 101 || w[1] > 999999 || !rod || rod >= bore || bore > 500 ||
+            !w[3] || w[3] > 4 || w[6] > 255) return 0x06090030u;
+        uint64_t seen = 0;
+        for (unsigned i = 0; i < 9; ++i) {
+            unsigned p = (w[4+i/4] >> (8*(i%4))) & 255u;
+            if (!p) continue;
+            if (p > PIN_COUNT || p == 6 || p == 7 || p == 12 || p == 15 ||
+                (seen & (1ull << p))) return 0x06090030u;
+            seen |= 1ull << p;
+        }
+        if (g_nmt_state != NMT_OPER || !g_pressure_ready || g_p1_sample_fault ||
+            g_p2_sample_fault || !g_len_seen || !g_ang_seen ||
+            g_ms_acc - g_len_last_ms > TORQUE_INPUT_TIMEOUT_MS ||
+            g_ms_acc - g_ang_last_ms > TORQUE_INPUT_TIMEOUT_MS ||
+            (g_sec_state != 3 && g_sec_state != 5)) return 0x08000022u;
+        for (unsigned i = 0; i < 3; ++i) w[7+i] = cal_store.uid[i];
+        w[10] = g_vehicle;
+        w[11] = AREA_MM2(bore, 0);
+        w[12] = AREA_MM2(bore, rod);
+        w[13] = g_sec_state == 3 ? 6 : 5;
+        w[14] = g_len_cm;
+        w[15] = g_ang_cdeg;
+        w[16] = g_p1_raw | ((uint32_t)g_p2_raw << 16);
+        w[17] = g_p1_001mpa | ((uint32_t)g_p2_001mpa << 16);
+        int64_t net = (int64_t)g_p1_001mpa*w[11] - (int64_t)g_p2_001mpa*w[12];
+        w[18] = (uint32_t)(net*w[3]/100);
+        w[19] = 0;
+        for (unsigned i = 0; i < 19; ++i) w[19] = cal_crc_word(w[19], w[i]);
+    }
+    *reply = w[sub];
+    if (sub < 19) next = sub + 1u;
+    return 0;
+}
+
 static void sdo_handle(const uint8_t d[8])
 {
     if (g_nmt_state != NMT_PREOP && g_nmt_state != NMT_OPER) return;
@@ -1159,6 +1218,15 @@ static void sdo_handle(const uint8_t d[8])
     uint16_t idx = (uint16_t)(d[1] | ((uint16_t)d[2] << 8));
     uint8_t sub = d[3];
     uint8_t v[4] = {d[4], d[5], d[6], d[7]};
+    if (idx == 0x20D4u) {
+        uint32_t value = v[0] | ((uint32_t)v[1]<<8) | ((uint32_t)v[2]<<16) | ((uint32_t)v[3]<<24);
+        uint32_t result;
+        uint32_t error = model_request(cmd, sub, value, &result);
+        if (error) { sdo_abort(idx, sub, error); return; }
+        uint8_t r[4] = {result, result>>8, result>>16, result>>24};
+        sdo_reply(0x60u, idx, sub, r);
+        return;
+    }
     if (idx == CAL_FIVE || idx == CAL_SIX) {
         const torque_cal_t *cal = idx == CAL_FIVE ? &kTorqueCal5 : &kTorqueCal;
         uint32_t value = v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) |
