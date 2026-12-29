@@ -448,7 +448,12 @@ static torque_cal_t kTorqueCal5 = {
     .hinge_d_cm = -150, .hinge_h0_cm = 273, .cut_enable = 0,
 };
 /* 屏标定以到位 DI 为准，0x2028 的请求值没有选择参数组的权限。 */
-static cal_reel_t g_reel = {12371, -355, 2429, -943};
+/* 车型 32 的两点实测，和旧 Flash 拉线记录分别持有。
+ * 定点计算先除后加，1016 / 3523 分别得到 880 / 4000 cm。
+ * 角度沿用当日实测零位修正 -1.4°，斜率仍为原值。 */
+static const cal_reel_t kH6C1Reel = {12445, -384, 2429, -1083};
+static cal_reel_t g_legacy_reel;
+static cal_reel_t g_reel;
 static int g_pressure_ready;
 static void torque_filter_reset(void);
 static cal_context_t calibration_context(void)
@@ -468,12 +473,39 @@ static void calibration_apply(void)
     g_torque_ok = 0;
 }
 
+static void reel_apply(void)
+{
+    g_reel = g_vehicle == 0x20u ? kH6C1Reel : g_legacy_reel;
+    g_len_seen = g_ang_seen = 0;
+    g_len_cm = g_ang_cdeg = 0;
+    g_len_raw = g_ang_raw = 0;
+    calibration_apply();
+}
+
 static int param_load(void)
 {
-    int loaded = cal_load(&g_reel);
-    calibration_apply();
-    g_len_seen = g_ang_seen = 0;
+    int loaded = cal_load(&g_legacy_reel, &kH6C1Reel);
+    reel_apply();
     return loaded;
+}
+
+static void reel_receive(uint16_t length, uint16_t angle, uint32_t now)
+{
+    g_len_raw = length;
+    g_ang_raw = angle;
+    g_len_cm = (int32_t)((int64_t)g_reel.len_k * length / 10000) + g_reel.len_c;
+    g_ang_cdeg = (int32_t)((int64_t)g_reel.ang_k * angle / 1000) + g_reel.ang_c;
+    /* Do not publish a negative length or truncate an invalid reading to 16 bits. */
+    g_len_seen = length != UINT16_MAX && g_len_cm > 0 && g_len_cm <= UINT16_MAX;
+    g_ang_seen = angle != UINT16_MAX && g_ang_cdeg >= INT16_MIN && g_ang_cdeg <= INT16_MAX;
+    if (!g_len_seen) g_len_cm = 0;
+    if (!g_ang_seen) g_ang_cdeg = 0;
+    g_len_last_ms = g_ang_last_ms = now;
+    if (!g_len_seen || !g_ang_seen) {
+        g_torque_ok = 0;
+        cal_invalidate_sample();
+        torque_filter_reset();
+    }
 }
 
 /* Muse 3a48e3a: both arms use this legacy grid at 1 per mille.
@@ -1000,8 +1032,9 @@ static uint32_t calibration_inhibits(uint32_t now)
 static void torque_update(uint32_t now_ms)
 {
     /* 五节、六节分别使用独立重量标定；切换态不输出力矩。切断继续关闭。 */
-    /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
-    kTorqueCal.hinge_d_cm = -214 + (int32_t)((int64_t)g_len_cm * 61 / 1000); /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
+    /* 保持车型 32 当天采集所用几何口径，其他车型保留既有偏距公式。 */
+    kTorqueCal.hinge_d_cm = g_vehicle == 0x20u ? -118 :
+        -214 + (int32_t)((int64_t)g_len_cm * 61 / 1000);
     kTorqueCal5.hinge_d_cm = kTorqueCal.hinge_d_cm;
     int is_six = (g_sec_state == 0x03u);
     int is_five = (g_sec_state == 0x05u);
@@ -1089,7 +1122,22 @@ static void send_pdos(uint32_t now_ms)
     (void)can_send(ID_PDO_WGT, d);
     /* 0x2A8 幅度/高度（0.01m） */
     if (g_torque_ok) torque_fill_2a8(d, &g_torque);
-    else { d[0]=0;d[1]=0;d[2]=0;d[3]=0;d[4]=0;d[5]=0;d[6]=0;d[7]=0; }
+    else {
+        d[0] = d[1] = d[2] = d[3] = 0;
+        if (g_vehicle == 0x20u && g_sec_state == 3u &&
+            g_len_seen && g_ang_seen &&
+            now_ms - g_len_last_ms <= TORQUE_INPUT_TIMEOUT_MS &&
+            now_ms - g_ang_last_ms <= TORQUE_INPUT_TIMEOUT_MS &&
+            g_len_cm > 2128 && g_len_cm <= 4000 &&
+            g_ang_cdeg > 0 && g_ang_cdeg <= 8000) {
+            /* 六节长臂仅提供几何估算供采集对照。没有额定和吊重输出。 */
+            torque_out_t geometry = {
+                .amp_cm = torque_amplitude_cm(g_len_cm, g_ang_cdeg, kTorqueCal.hinge_d_cm),
+                .height_cm = torque_height_cm(g_len_cm, g_ang_cdeg, kTorqueCal.hinge_h0_cm)
+            };
+            if (geometry.amp_cm > 0) torque_fill_2a8(d, &geometry);
+        }
+    }
     d[4] = 0x9Cu; d[5] = 0x63u; d[6] = 0; d[7] = 0; /* 原厂尾字节恒9C 63 00 00 */
     (void)can_send(ID_PDO_AMP, d);
     /* 0x2D8 故障位图（屏位定义） */
@@ -1168,7 +1216,12 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
         break;
     case 0x2010u: if (g_duty != val) { g_duty = val; calibration_apply(); } break;
     case 0x2011u: if (g_struct != val) { g_struct = val; calibration_apply(); } break;
-    case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; calibration_apply(); } break;
+    case 0x2022u:
+        if (g_vehicle != (val & 0xFFu)) {
+            g_vehicle = val & 0xFFu;
+            reel_apply();
+        }
+        break;
     default: break;
     }
     (void)sub;
@@ -1358,7 +1411,7 @@ static void sdo_handle(const uint8_t d[8])
         /* 旧 1010:00 只保留拉线参数，不提交任何待写重量。 */
         if (idx == 0x1010u && sub == 0) {
             if (cmd == 0x23u && d[4] == 's' && d[5] == 'a' && d[6] == 'v' && d[7] == 'e') {
-                if (cal_save_legacy(&g_reel)) sdo_reply(0x60u, idx, sub, v);
+                if (cal_save_legacy(&g_legacy_reel)) sdo_reply(0x60u, idx, sub, v);
                 else sdo_abort(idx, sub, SDO_ABORT_CMD);
             }
             else sdo_abort(idx, sub, SDO_ABORT_CMD);
@@ -1367,8 +1420,8 @@ static void sdo_handle(const uint8_t d[8])
         /* 安卓车型选择页发 0x1011:01 "load"；兼容原厂/手册使用的 :00。 */
         if (idx == 0x1011u && (sub == 0u || sub == 1u)) {
             if (cmd == 0x23u && d[4] == 'l' && d[5] == 'o' && d[6] == 'a' && d[7] == 'd') {
-                if (cal_reload(&g_reel, sub == 1u)) {
-                    calibration_apply();
+                if (cal_reload(&g_legacy_reel, sub == 1u)) {
+                    reel_apply();
                     sdo_reply(0x60u, idx, sub, v);
                 } else sdo_abort(idx, sub, 0x06060000u);
             } else sdo_abort(idx, sub, SDO_ABORT_CMD);
@@ -1425,16 +1478,10 @@ static void can_poll_rx(uint32_t now_ms)
                         (uint8_t)((rdl >> 16) & 0xFFu), (uint8_t)((rdl >> 24) & 0xFFu),
                         (uint8_t)(rdh & 0xFFu), (uint8_t)((rdh >> 8) & 0xFFu),
                         (uint8_t)((rdh >> 16) & 0xFFu), (uint8_t)((rdh >> 24) & 0xFFu)};
-        /* L50-C2S 拉线盒扩展帧 0x14020010（2026-12-10 旧实车日志拟合）：
-         * B0-B1 长度原始、B2-B3 角度原始（大端）；臂长(cm)=1.2335*原始-365，
-         * 角度(0.01°)=2.961*原始-2055。台架喂 198/1A8 仍保留作替身输入。 */
+        /* L50-C2S 0x14020010: B0-B1 长度原始值，B2-B3 角度原始值，大端。 */
         if ((rir & 6u) == 4u && ((rir >> 3) & 0x1FFFFFFFu) == 0x14020010u && dlc >= 4) {
-            g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
-            g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
-            g_len_cm = (int32_t)((g_reel.len_k * (int32_t)g_len_raw) / 10000 + g_reel.len_c);
-            g_ang_cdeg = (int32_t)((g_reel.ang_k * (int32_t)g_ang_raw) / 1000 + g_reel.ang_c); /* 角度系数逐车标定，存Flash */
-            g_len_last_ms = g_ang_last_ms = now_ms;
-            g_len_seen = g_ang_seen = 1u;
+            reel_receive((uint16_t)((d[0] << 8) | d[1]),
+                         (uint16_t)((d[2] << 8) | d[3]), now_ms);
             continue;
         }
         if (id == ID_NMT) { nmt_handle(d, dlc); continue; }

@@ -6,7 +6,7 @@
 #include <stdio.h>
 
 static uint8_t pressure[8], copy1[8], copy2[8];
-static uint8_t answer[8], fault[8], weight[8];
+static uint8_t answer[8], fault[8], weight[8], amplitude[8];
 static int answered;
 int cal_test_send(uint16_t id, const uint8_t d[8])
 {
@@ -16,6 +16,7 @@ int cal_test_send(uint16_t id, const uint8_t d[8])
     if (id == 0x1D8) memcpy(copy2, d, 8);
     if (id == ID_PDO_FLT) memcpy(fault, d, 8);
     if (id == ID_PDO_WGT) memcpy(weight, d, 8);
+    if (id == ID_PDO_AMP) memcpy(amplitude, d, 8);
     return 1;
 }
 
@@ -47,6 +48,42 @@ static void pose(int arm, int len, int angle, unsigned p1, unsigned p2)
 }
 
 static unsigned u16(const uint8_t *d) { return d[0] | ((unsigned)d[1] << 8); }
+
+static void check_reel(void)
+{
+    const uint8_t load[8] = {0x23,0x11,0x10,1,'l','o','a','d'};
+    const uint8_t model32[8] = {0x2F,0x22,0x20,1,32};
+    const uint8_t model34[8] = {0x2F,0x22,0x20,1,34};
+    int before = writes;
+    uint32_t id = cal_store.reel_id;
+    reel_receive(1016, 2088, 10);
+    assert(g_len_cm == 880 && g_ang_cdeg == 3988 && g_len_seen && g_ang_seen);
+    reel_receive(3523, 2088, 11);
+    assert(g_len_cm == 4000);
+    reel_receive(1007, 2088, 12);
+    assert(g_len_cm == 869); /* an out-of-range reading is not the base stop */
+    reel_receive(0, UINT16_MAX, 13);
+    assert(!g_len_seen && !g_ang_seen && !g_len_cm && !g_ang_cdeg);
+
+    sdo_handle(model34);
+    assert(answer[0] == 0x60 && !g_len_seen && !g_ang_seen);
+    reel_receive(1016, 2088, 14);
+    assert(g_len_cm == 901 && g_ang_cdeg == 4128);
+    sdo_handle(model32);
+    assert(answer[0] == 0x60 && !g_len_seen && !g_ang_seen);
+    reel_receive(3523, 2088, 15);
+    sdo_handle(load);
+    assert(answer[0] == 0x60 && !g_len_seen && !g_ang_seen);
+    assert(g_reel.len_k == 12445 && g_reel.len_c == -384);
+    assert(cal_store.reel_id == id && writes == before);
+
+    pose(6, 3520, 4990, 350, 210);
+    assert(!g_torque_ok && !u16(weight) && !u16(weight + 2) && !u16(weight + 4));
+    assert(u16(amplitude) > 2100 && u16(amplitude) < 2200);
+    send_pdos(g_ms_acc + TORQUE_INPUT_TIMEOUT_MS + 1);
+    assert(!u16(amplitude) && !u16(weight));
+    fputs("H6C-1 endpoints, reload, model isolation, long geometry and stale input: PASS\n", stderr);
+}
 
 static void check_pressure_pdos(void)
 {
@@ -97,6 +134,8 @@ int main(void)
         if (state == 1) assert(answer[0] == 0x80 && answer[4] == 0x22 && answer[7] == 8);
         else assert(answer[0] == 0x60 && answer[4] == (state == 3));
     }
+    boot();
+    check_reel();
     boot();
     check_pressure_pdos();
     check_alarm();

@@ -14,7 +14,7 @@ enum { MAGIC_I, PROFILE, UID0, UID1, UID2, ARM, DUTY, REV, PAIR, REEL,
 _Static_assert(SEAL + 1 == CAL_WORDS && CAL_SLOTS * CAL_WORDS * 4u == 128u * 1024u,
                "sector 11 layout");
 cal_store_t cal_store;
-static cal_reel_t current_reel;
+static cal_reel_t legacy_reel;
 static int legacy_valid;
 
 #ifdef CAL_TEST
@@ -109,7 +109,7 @@ static int valid_record(unsigned slot, unsigned arm, uint32_t profile)
     return p[MAGIC_I] == MAGIC && p[PROFILE] == profile &&
         p[SEAL] == COMMITTED && p[REV] == slot && p[ARM] == arm &&
         p[UID0] == cal_store.uid[0] && p[UID1] == cal_store.uid[1] &&
-        p[UID2] == cal_store.uid[2] && p[REEL] == cal_store.reel_id &&
+        p[UID2] == cal_store.uid[2] &&
         cal_pair_valid(p[PAIR]) && cal_duty_valid(p[DUTY]) &&
         p[CHECK] == checksum(p, CHECK);
 }
@@ -134,7 +134,7 @@ static int load_legacy(cal_reel_t *r)
     return 1;
 }
 
-int cal_load(cal_reel_t *reel)
+int cal_load(cal_reel_t *reel, const cal_reel_t *weight_reel)
 {
     cal_reset();
     cal_store = (cal_store_t){.next = 1};
@@ -148,9 +148,12 @@ int cal_load(cal_reel_t *reel)
     }
     legacy_valid = load_legacy(reel);
     if (!legacy_valid && !blank(cal_flash[0], CAL_WORDS)) cal_store.blocked = 1;
-    current_reel = *reel;
-    const uint32_t geometry[4] = {(uint32_t)reel->len_k, (uint32_t)reel->len_c,
-                                  (uint32_t)reel->ang_k, (uint32_t)reel->ang_c};
+    legacy_reel = *reel;
+    const cal_reel_t *effective = weight_reel ? weight_reel : reel;
+    const uint32_t geometry[4] = {
+        (uint32_t)effective->len_k, (uint32_t)effective->len_c,
+        (uint32_t)effective->ang_k, (uint32_t)effective->ang_c
+    };
     cal_store.reel_id = checksum(geometry, 4);
     for (unsigned slot = 1; slot < CAL_SLOTS; ++slot) {
         const volatile uint32_t *p = cal_flash[slot];
@@ -165,13 +168,13 @@ int cal_load(cal_reel_t *reel)
         }
         if (p[SEAL] == ERASED) continue; /* incomplete, never reuse this slot */
         unsigned arm = p[ARM];
-        /* A valid pre-alignment record still occupies its slot. Never activate
-         * it, copy it across arms, or erase it to make room for this profile. */
-        if (previous && valid_record(slot, arm, profile)) continue;
-        if (!valid_record(slot, arm, CAL_PROFILE)) {
+        if (profile == ERASED || !valid_record(slot, arm, profile)) {
             cal_store.blocked = 1; /* retain previous good values, signal storage fault */
             continue;
         }
+        /* A verified record from another geometry or profile is historical.
+         * Corrupt and foreign-controller records still block storage. */
+        if (previous || p[REEL] != cal_store.reel_id) continue;
         cal_store.revision[arm - 5] = slot;
         cal_store.pair[arm - 5] = p[PAIR];
         cal_store.duty[arm - 5] = p[DUTY];
@@ -184,7 +187,9 @@ int cal_read_pair(unsigned arm, uint32_t *pair)
     if (cal_store.blocked || (arm != 5 && arm != 6)) return 0;
     unsigned i = arm - 5, slot = cal_store.revision[i];
     if (!slot) { *pair = 0; return 1; }
-    if (!valid_record(slot, arm, CAL_PROFILE) || cal_flash[slot][DUTY] != cal_store.duty[i]) return 0;
+    if (!valid_record(slot, arm, CAL_PROFILE) ||
+        cal_flash[slot][REEL] != cal_store.reel_id ||
+        cal_flash[slot][DUTY] != cal_store.duty[i]) return 0;
     *pair = cal_flash[slot][PAIR];
     return *pair == cal_store.pair[i];
 }
@@ -198,10 +203,10 @@ int cal_reload(cal_reel_t *reel, int allow_defaults)
     if (!cal_read_pair(5, &five) || !cal_read_pair(6, &six)) return 0;
     if (legacy_valid) {
         cal_reel_t checked;
-        if (!load_legacy(&checked) || memcmp(&checked, &current_reel, sizeof(checked))) return 0;
+        if (!load_legacy(&checked) || memcmp(&checked, &legacy_reel, sizeof(checked))) return 0;
     } else if (!blank(cal_flash[0], CAL_WORDS)) return 0;
     if (!allow_defaults && !legacy_valid && !five && !six) return 0;
-    *reel = current_reel;
+    *reel = legacy_reel;
     return 1;
 }
 
@@ -227,7 +232,10 @@ int cal_append(unsigned arm, uint32_t duty, uint32_t pair)
             return 0;
         }
     }
-    if (!valid_record(slot, arm, CAL_PROFILE)) { cal_store.blocked = 1; return 0; }
+    if (!valid_record(slot, arm, CAL_PROFILE) || dst[REEL] != cal_store.reel_id) {
+        cal_store.blocked = 1;
+        return 0;
+    }
     cal_store.next++;
     cal_store.revision[i] = slot;
     cal_store.pair[i] = pair;
@@ -240,7 +248,7 @@ int cal_append(unsigned arm, uint32_t duty, uint32_t pair)
 int cal_save_legacy(const cal_reel_t *reel)
 {
     if (cal_store.blocked || !valid_reel(reel) ||
-        memcmp(reel, &current_reel, sizeof(*reel)) != 0) return 0;
+        memcmp(reel, &legacy_reel, sizeof(*reel)) != 0) return 0;
     cal_reel_t readback;
     if (!legacy_valid) {
         if (!blank(cal_flash[0], CAL_WORDS)) return 0;

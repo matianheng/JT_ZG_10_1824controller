@@ -34,7 +34,8 @@ typedef struct {
 } cal_context_t;
 
 /* Called at boot and on explicit reload. Never restore an arm selection from flash. */
-int cal_load(cal_reel_t *reel);
+/* Load the legacy reel separately from the model's effective weight-calibration geometry. */
+int cal_load(cal_reel_t *legacy, const cal_reel_t *weight_reel);
 int cal_reload(cal_reel_t *reel, int allow_defaults);
 void cal_invalidate_sample(void);
 int cal_save_legacy(const cal_reel_t *reel);
