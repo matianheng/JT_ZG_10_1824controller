@@ -1460,6 +1460,7 @@ static void can_poll_rx(uint32_t now_ms)
             g_len_raw = (uint16_t)((d[0] << 8) | d[1]);
             g_ang_raw = (uint16_t)((d[2] << 8) | d[3]);
             g_len_cm = (int32_t)((g_reel.len_k * (int32_t)g_len_raw) / 10000 + g_reel.len_c);
+            if (g_vehicle == 32u && g_len_cm < 880) g_len_cm = 880; /* 基本臂缩到位显示8.8, 拉线重复性不显8.7 */
             g_ang_cdeg = (int32_t)((g_reel.ang_k * (int32_t)g_ang_raw) / 1000 + g_reel.ang_c); /* 角度系数逐车标定，存Flash */
             g_len_last_ms = g_ang_last_ms = now_ms;
             g_len_seen = g_ang_seen = 1u;
