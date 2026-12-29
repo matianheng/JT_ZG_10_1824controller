@@ -1036,7 +1036,7 @@ static void torque_update(uint32_t now_ms)
     const torque_cal_t *torque_cal = is_six ? &kTorqueCal : &kTorqueCal5;
     const torque_rated_table_t *rated_table =
         is_six ? &kRatedTable6 : (is_five ? &kRatedTable : 0);
-    int mode_range_ok = g_len_cm >= 870 && g_ang_cdeg > 0 &&
+    int mode_range_ok = g_len_cm >= 860 && g_ang_cdeg > 0 &&
         !(g_ang_cdeg < 500 && g_p1_001mpa < 300) &&
         ((is_six && g_len_cm <= 2128 && g_ang_cdeg <= 8000) ||
          (is_five && g_len_cm <= 3380 && g_ang_cdeg <= 7500));
