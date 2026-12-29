@@ -410,7 +410,8 @@ static uint8_t  g_pdo_period = PDO_PERIOD_DEFAULT; /* 0x2002：n×10ms，默认 
 static uint32_t g_duty = 0x18u;           /* SDO 0x2010 工况（原厂实车读回0x18=3倍率; 旧0x20屏显4X） */
 static uint32_t g_struct = 0u;            /* SDO 0x2011 结构参数（v2 只存不应用） */
 static uint32_t g_vehicle = 0x20u;        /* SDO 0x2022 车型（0x20=32 JTC12H6C-1; 屏源码modelType=32才显示臂节图标, 0x22=34不显示） */
-static uint8_t g_sec_state = 0x01u;       /* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
+static uint8_t g_sec_state = 0x01u;
+/* 0x1F8 byte7: 03六节到位/05五节到位/01切换中或信号矛盾 */
 static uint32_t g_baud = 3u;              /* SDO 0x2000 波特率（3=250K；v2 只存不换） */
 static uint32_t g_nodeid = NODE_ID;       /* SDO 0x2001 节点号（v2 只存不换） */
 static uint16_t g_p1_raw = 0;             /* P1 本机 ADC 均值（slot0/ch1） */
@@ -547,8 +548,6 @@ static int32_t five_residual(int32_t length, int32_t angle)
     int32_t corr = torque_grid_delta(&kCorrGrid5, length, angle);
     /* Match the executed Muse expression: below 25 degrees, independent of length. */
     if (angle < 2500) corr -= 25 * (2500 - angle) / 2500;
-    /* 2026-12-29五节33点拟合: 误差=0.017*L-0.324t */
-    if (g_vehicle == 32u) corr -= 17 * length / 1000 - 32;
     return corr;
 }
 
@@ -1040,7 +1039,7 @@ static void torque_update(uint32_t now_ms)
         is_six ? &kRatedTable6 : (is_five ? &kRatedTable : 0);
     int mode_range_ok = g_len_cm >= 860 && g_ang_cdeg > 0 &&
         !(g_ang_cdeg < 500 && g_p1_001mpa < 300) &&
-        ((is_six && g_len_cm <= 2128 && g_ang_cdeg <= 8000) ||
+        ((is_six && g_len_cm <= 4000 && g_ang_cdeg <= 8000) ||
          (is_five && g_len_cm <= 3380 && g_ang_cdeg <= 7500));
     int inputs_fresh = g_len_seen && g_ang_seen &&
         (uint32_t)(now_ms - g_len_last_ms) <= TORQUE_INPUT_TIMEOUT_MS &&
@@ -1183,7 +1182,7 @@ static int sdo_lookup(uint16_t idx, uint8_t sub, uint32_t *val, int *writable)
     case 0x2028u:
         if (sub != 1) return 0;
         *val = g_sec_state == 3u;
-        *writable = 0;
+        *writable = 1;
         return 1;
     default: return 0;
     }
@@ -1564,7 +1563,6 @@ int main(void)
     clock_force_hsi16();
     RCC_AHB1ENR |= 0x1Fu;  /* GPIOA-E 时钟 */
     (void)RCC_AHB1ENR;
-    pushrod_inputs(&MODER(GPIOA_BASE), &PUPDR(GPIOA_BASE));
     RCC_APB2ENR |= (1u << 8) | (1u << 9) | (1u << 10);  /* ADC1/2/3 时钟 */
     /* SysTick仅作delay_us基准，不开中断（向量表仅16项，开总中断
        台架实测喂帧挂死）。毫秒计时走DWT周期计数器轮询。 */
@@ -1623,7 +1621,7 @@ int main(void)
     for (;;) {
         ms = ms_now();                    /* 真实毫秒（DWT 轮询） */
         REG32(0x40003000u) = 0xAAAAu;     /* IWDG 喂狗 */
-        can_poll_rx(ms);                  /* 收 NMT/主机心跳/SDO/ID 192（每轮至多 8 帧） */
+        can_poll_rx(ms);
 
         /* ---- 输入采样（50ms）：主令/模式/P1/P2 ---- */
         if (di_ready && (ms - last_di >= 50u)) {
