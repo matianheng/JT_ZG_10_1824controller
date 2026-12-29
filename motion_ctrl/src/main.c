@@ -448,7 +448,7 @@ static torque_cal_t kTorqueCal5 = {
     .hinge_d_cm = -150, .hinge_h0_cm = 273, .cut_enable = 0,
 };
 /* 屏标定以到位 DI 为准，0x2028 的请求值没有选择参数组的权限。 */
-static cal_reel_t g_reel = {12371, -355, 2429, -943};
+static cal_reel_t g_reel = {12371, -377, 2429, -943};
 static int g_pressure_ready;
 static void torque_filter_reset(void);
 static cal_context_t calibration_context(void)
