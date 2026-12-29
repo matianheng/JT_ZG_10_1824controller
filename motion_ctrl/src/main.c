@@ -474,7 +474,7 @@ static void calibration_apply(void)
 typedef struct { uint32_t code; int32_t basic_cm; int32_t raw_at_basic;
                  uint32_t bore_mm; uint32_t rod_mm; int32_t hinge_h0_cm; int32_t hook_centi_t; int32_t ang_corr_cdeg; int32_t amp_corr_cm; } vehicle_params_t;
 static const vehicle_params_t kVehicleParams[] = {
-    {32u, 880, 1016, 210u, 160u, 273, 20, -140, 33}, /* JTC12H6C-1; 2026-12-29角度仪19.3对屏显20.7, 实际幅度大0.3 */
+    {32u, 880, 1016, 210u, 160u, 273, 20, -140, 54}, /* JTC12H6C-1; 2026-12-29角度仪19.3对屏显20.7, 实际幅度大0.3 */
 };
 static int32_t g_amp_corr_cm = 0;
 static void vehicle_reel_apply(void)
@@ -1029,7 +1029,7 @@ static void torque_update(uint32_t now_ms)
 {
     /* 五节、六节分别使用独立重量标定；切换态不输出力矩。切断继续关闭。 */
     /* R 偏距随臂长：厂家19点 R-L·cosθ = -2.14+0.061L (m) */
-    kTorqueCal.hinge_d_cm = -214 + g_amp_corr_cm + (int32_t)((int64_t)g_len_cm * 61 / 1000); /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
+    kTorqueCal.hinge_d_cm = -214 + g_amp_corr_cm + (int32_t)((int64_t)g_len_cm * 37 / 1000); /* 2026-12-29两点拟合: 8.8m/7.0m, 15m/13.4m */ /* -2.14+0.061L(m); 原/10000少除10,R少报约1m致额定跌破表下限变0 */
     kTorqueCal5.hinge_d_cm = kTorqueCal.hinge_d_cm;
     int is_six = (g_sec_state == 0x03u);
     int is_five = (g_sec_state == 0x05u);
