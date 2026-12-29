@@ -484,15 +484,18 @@ static void vehicle_reel_apply(void)
     for (unsigned i = 0; i < sizeof(kVehicleParams)/sizeof(kVehicleParams[0]); i++)
         if (kVehicleParams[i].code == g_vehicle) vp = &kVehicleParams[i];
     if (!vp) { g_reel.len_k = 12371; g_reel.len_c = -355; g_amp_corr_cm = 0; return; } /* 未标定车型暂用旧零点 */
-    g_reel.len_k = vp->len_k; /* 两点标定: AD1016=8.80m AD3523=40.00m */
-    g_reel.len_c = vp->basic_cm - (int32_t)((int64_t)g_reel.len_k * vp->raw_at_basic / 10000);
+    if (cal_sensor_vehicle() != vp->code) {
+        /* 无保存的传感器标定时用车型表两点值: AD1016=8.80m AD3523=40.00m */
+        g_reel.len_k = vp->len_k;
+        g_reel.len_c = vp->basic_cm - (int32_t)((int64_t)g_reel.len_k * vp->raw_at_basic / 10000);
+        g_reel.ang_k = 2429;
+        }
     kTorqueCal.cyl_a1_mm2 = AREA_MM2(vp->bore_mm, 0);
     kTorqueCal.cyl_a2_mm2 = AREA_MM2(vp->bore_mm, vp->rod_mm);
     kTorqueCal5.cyl_a1_mm2 = kTorqueCal.cyl_a1_mm2;
     kTorqueCal5.cyl_a2_mm2 = kTorqueCal.cyl_a2_mm2;
     kTorqueCal.hinge_h0_cm = vp->hinge_h0_cm;
     kTorqueCal5.hinge_h0_cm = vp->hinge_h0_cm;
-    g_reel.ang_c = -943 + vp->ang_corr_cdeg;
     g_amp_corr_cm = vp->amp_corr_cm;
     kTorqueCal.hook_centi_t = vp->hook_centi_t;
     kTorqueCal5.hook_centi_t = vp->hook_centi_t;
@@ -1347,6 +1350,23 @@ static void sdo_handle(const uint8_t d[8])
     uint16_t idx = (uint16_t)(d[1] | ((uint16_t)d[2] << 8));
     uint8_t sub = d[3];
     uint8_t v[4] = {d[4], d[5], d[6], d[7]};
+    if (idx == 0x20D7u) {  /* 传感器两点标定: 01 len_k 02 len_c 03 ang_k 04 ang_c 05 提交存Flash */
+        static cal_reel_t pending;
+        uint32_t value = v[0] | ((uint32_t)v[1]<<8) | ((uint32_t)v[2]<<16) | ((uint32_t)v[3]<<24);
+        if (cmd != 0x23u) { sdo_abort(idx, sub, SDO_ABORT_CMD); return; }
+        if (sub == 1u) pending.len_k = (int32_t)value;
+        else if (sub == 2u) pending.len_c = (int32_t)value;
+        else if (sub == 3u) pending.ang_k = (int32_t)value;
+        else if (sub == 4u) pending.ang_c = (int32_t)value;
+        else if (sub == 5u) {
+            if (!cal_sensor_save(&pending, g_vehicle)) {
+                sdo_abort(idx, sub, 0x06060000u); return;
+            }
+            g_reel = pending;
+        } else { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
+        sdo_reply(0x60u, idx, sub, v);
+        return;
+    }
     if (idx == 0x20D4u) {
         uint32_t value = v[0] | ((uint32_t)v[1]<<8) | ((uint32_t)v[2]<<16) | ((uint32_t)v[3]<<24);
         uint32_t result;

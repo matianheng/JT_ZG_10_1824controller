@@ -5,6 +5,7 @@
 
 #define LEGACY_MAGIC 0x4a544331u
 #define MAGIC        0x4a544332u
+#define SENSOR_MAGIC 0x4a544333u
 #define PREVIOUS_PROFILE 0x4a540201u   /* earlier development K/C and pressure scale */
 #define LINEAR_PROFILE   0x4a540202u   /* before Muse directional compensation */
 #define COMMITTED    0x43414c32u
@@ -16,6 +17,8 @@ _Static_assert(SEAL + 1 == CAL_WORDS && CAL_SLOTS * CAL_WORDS * 4u == 128u * 102
 cal_store_t cal_store;
 static cal_reel_t current_reel;
 static int legacy_valid;
+static cal_reel_t sensor_reel;
+static uint32_t sensor_vehicle;
 
 #ifdef CAL_TEST
 #define program_word cal_test_program
@@ -134,11 +137,22 @@ static int load_legacy(cal_reel_t *r)
     return 1;
 }
 
+static int valid_sensor(unsigned slot)
+{
+    const volatile uint32_t *p = cal_flash[slot];
+    cal_reel_t r = {(int32_t)p[ARM], (int32_t)p[DUTY], (int32_t)p[PAIR], (int32_t)p[REEL]};
+    return p[MAGIC_I] == SENSOR_MAGIC && p[SEAL] == COMMITTED && p[REV] == slot &&
+        p[UID0] == cal_store.uid[0] && p[UID1] == cal_store.uid[1] &&
+        p[UID2] == cal_store.uid[2] && valid_reel(&r) &&
+        p[CHECK] == checksum(p, CHECK);
+}
+
 int cal_load(cal_reel_t *reel)
 {
     cal_reset();
     cal_store = (cal_store_t){.next = 1};
     legacy_valid = 0;
+    sensor_vehicle = 0;
     *reel = (cal_reel_t){12371, -355, 2429, -943};
     for (unsigned i = 0; i < 3; ++i) cal_store.uid[i] = cal_uid[i];
     if (cal_flash_kb != 1024u || blank(cal_store.uid, 3) ||
@@ -152,11 +166,33 @@ int cal_load(cal_reel_t *reel)
     const uint32_t geometry[4] = {(uint32_t)reel->len_k, (uint32_t)reel->len_c,
                                   (uint32_t)reel->ang_k, (uint32_t)reel->ang_c};
     cal_store.reel_id = checksum(geometry, 4);
+    /* Pre-scan sensor records so reel_id matches weight records saved under them. */
+    for (unsigned slot = 1; slot < CAL_SLOTS; ++slot) {
+        if (cal_flash[slot][MAGIC_I] == SENSOR_MAGIC && valid_sensor(slot)) {
+            const volatile uint32_t *p = cal_flash[slot];
+            sensor_reel = (cal_reel_t){(int32_t)p[ARM], (int32_t)p[DUTY],
+                                       (int32_t)p[PAIR], (int32_t)p[REEL]};
+            sensor_vehicle = p[PROFILE];
+        }
+    }
+    if (sensor_vehicle) {
+        const uint32_t g2[4] = {(uint32_t)sensor_reel.len_k, (uint32_t)sensor_reel.len_c,
+                                (uint32_t)sensor_reel.ang_k, (uint32_t)sensor_reel.ang_c};
+        cal_store.reel_id = checksum(g2, 4);
+    }
     for (unsigned slot = 1; slot < CAL_SLOTS; ++slot) {
         const volatile uint32_t *p = cal_flash[slot];
         if (blank(p, CAL_WORDS)) continue;
         if (slot != cal_store.next) cal_store.blocked = 1;
         cal_store.next = slot + 1;
+        if (p[MAGIC_I] == SENSOR_MAGIC) {
+            if (p[SEAL] == ERASED) continue;
+            if (!valid_sensor(slot)) { cal_store.blocked = 1; continue; }
+            sensor_reel = (cal_reel_t){(int32_t)p[ARM], (int32_t)p[DUTY],
+                                       (int32_t)p[PAIR], (int32_t)p[REEL]};
+            sensor_vehicle = p[PROFILE];
+            continue;
+        }
         uint32_t profile = p[PROFILE];
         int previous = profile == PREVIOUS_PROFILE || profile == LINEAR_PROFILE;
         if (p[MAGIC_I] != MAGIC || (profile != ERASED && profile != CAL_PROFILE && !previous)) {
@@ -176,7 +212,14 @@ int cal_load(cal_reel_t *reel)
         cal_store.pair[arm - 5] = p[PAIR];
         cal_store.duty[arm - 5] = p[DUTY];
     }
-    return !cal_store.blocked && (legacy_valid || cal_store.revision[0] || cal_store.revision[1]);
+    if (sensor_vehicle) {
+        *reel = sensor_reel; current_reel = sensor_reel;
+        const uint32_t geometry[4] = {(uint32_t)reel->len_k, (uint32_t)reel->len_c,
+                                      (uint32_t)reel->ang_k, (uint32_t)reel->ang_c};
+        cal_store.reel_id = checksum(geometry, 4);
+    }
+    return !cal_store.blocked && (legacy_valid || sensor_vehicle ||
+                                  cal_store.revision[0] || cal_store.revision[1]);
 }
 
 int cal_read_pair(unsigned arm, uint32_t *pair)
@@ -257,4 +300,35 @@ int cal_save_legacy(const cal_reel_t *reel)
     }
     legacy_valid = load_legacy(&readback);
     return legacy_valid && !memcmp(reel, &readback, sizeof(*reel));
+}
+
+uint32_t cal_sensor_vehicle(void) { return sensor_vehicle; }
+
+int cal_sensor_save(const cal_reel_t *reel, uint32_t vehicle)
+{
+    if (cal_store.blocked || !valid_reel(reel) || !vehicle) return 0;
+    if (sensor_vehicle == vehicle && !memcmp(reel, &sensor_reel, sizeof(*reel)))
+        return 1;
+    if (cal_store.next >= CAL_SLOTS) return 0;
+    unsigned slot = cal_store.next;
+    volatile uint32_t *dst = cal_flash[slot];
+    if (!blank(dst, CAL_WORDS)) { cal_store.blocked = 1; return 0; }
+    uint32_t record[CAL_WORDS] = {SENSOR_MAGIC, vehicle, cal_store.uid[0],
+        cal_store.uid[1], cal_store.uid[2], (uint32_t)reel->len_k,
+        (uint32_t)reel->len_c, slot, (uint32_t)reel->ang_k,
+        (uint32_t)reel->ang_c, ERASED, ERASED, ERASED, ERASED, 0, COMMITTED};
+    record[CHECK] = checksum(record, CHECK);
+    for (unsigned w = 0; w < CAL_WORDS; ++w) {
+        if ((record[w] != ERASED && !program_word(dst + w, record[w])) ||
+            dst[w] != record[w]) {
+            cal_store.blocked = 1;
+            return 0;
+        }
+    }
+    if (!valid_sensor(slot)) { cal_store.blocked = 1; return 0; }
+    cal_store.next++;
+    sensor_reel = *reel;
+    sensor_vehicle = vehicle;
+    current_reel = *reel;
+    return 1;
 }

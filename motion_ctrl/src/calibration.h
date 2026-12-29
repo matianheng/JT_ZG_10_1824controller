@@ -38,6 +38,9 @@ int cal_load(cal_reel_t *reel);
 int cal_reload(cal_reel_t *reel, int allow_defaults);
 void cal_invalidate_sample(void);
 int cal_save_legacy(const cal_reel_t *reel);
+/* Sensor two-point calibration (reel+angle), append-only flash record per vehicle. */
+int cal_sensor_save(const cal_reel_t *reel, uint32_t vehicle);
+uint32_t cal_sensor_vehicle(void); /* 0 = none saved */
 void cal_coefficients(unsigned arm, cal_context_t context, int32_t *k, int32_t *corr);
 void cal_reset(void);
 /* Any inhibit rejects calibration. Only bits 0..2 allow read-only diagnostics. */
