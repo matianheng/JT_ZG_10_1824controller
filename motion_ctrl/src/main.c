@@ -468,10 +468,16 @@ static void calibration_apply(void)
     g_torque_ok = 0;
 }
 
+/* 拉线零点跟车型走: 32=JTC12H6C-1 实车 raw1016=8.80m -> -377 (2026-12-29);
+ * 其他车型暂用 -355, 各车型标定后在此加行。Flash 旧值不覆盖车型值。 */
+static void vehicle_reel_apply(void)
+{
+    g_reel.len_c = (g_vehicle == 32u) ? -377 : -355;
+}
 static int param_load(void)
 {
     int loaded = cal_load(&g_reel);
-    if (g_reel.len_c == -355) g_reel.len_c = -377; /* 2026-12-29 实车: raw1016原厂8.80m, Flash旧值-355覆盖默认值 */
+    vehicle_reel_apply();
     calibration_apply();
     g_len_seen = g_ang_seen = 0;
     return loaded;
@@ -1169,7 +1175,7 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
         break;
     case 0x2010u: if (g_duty != val) { g_duty = val; calibration_apply(); } break;
     case 0x2011u: if (g_struct != val) { g_struct = val; calibration_apply(); } break;
-    case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; calibration_apply(); } break;
+    case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; vehicle_reel_apply(); calibration_apply(); } break;
     default: break;
     }
     (void)sub;
