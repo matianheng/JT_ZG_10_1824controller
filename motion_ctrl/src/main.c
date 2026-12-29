@@ -547,6 +547,8 @@ static int32_t five_residual(int32_t length, int32_t angle)
     int32_t corr = torque_grid_delta(&kCorrGrid5, length, angle);
     /* Match the executed Muse expression: below 25 degrees, independent of length. */
     if (angle < 2500) corr -= 25 * (2500 - angle) / 2500;
+    /* 2026-12-29五节33点拟合: 误差=0.017*L-0.324t */
+    if (g_vehicle == 32u) corr -= 17 * length / 1000 - 32;
     return corr;
 }
 
