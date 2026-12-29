@@ -468,11 +468,29 @@ static void calibration_apply(void)
     g_torque_ok = 0;
 }
 
-/* 拉线零点跟车型走: 32=JTC12H6C-1 实车 raw1016=8.80m -> -377 (2026-12-29);
- * 其他车型暂用 -355, 各车型标定后在此加行。Flash 旧值不覆盖车型值。 */
+/* 结构参数跟车型走 (2026-12-29 用户定): 基本臂长/活塞/杆径/铰点高/钩重按车型表,
+ * 拉线零点由结构基本臂长对实车原始值反算: len_c = basic_cm - len_k*raw_at_basic/10000。
+ * 32=JTC12H6C-1: 基本8.80m, 实车raw1016 -> -377。其他车型标定后在此加行。 */
+typedef struct { uint32_t code; int32_t basic_cm; int32_t raw_at_basic;
+                 uint32_t bore_mm; uint32_t rod_mm; int32_t hinge_h0_cm; int32_t hook_centi_t; } vehicle_params_t;
+static const vehicle_params_t kVehicleParams[] = {
+    {32u, 880, 1016, 210u, 160u, 273, 20}, /* JTC12H6C-1 结构表2026-12-10 */
+};
 static void vehicle_reel_apply(void)
 {
-    g_reel.len_c = (g_vehicle == 32u) ? -377 : -355;
+    const vehicle_params_t *vp = 0;
+    for (unsigned i = 0; i < sizeof(kVehicleParams)/sizeof(kVehicleParams[0]); i++)
+        if (kVehicleParams[i].code == g_vehicle) vp = &kVehicleParams[i];
+    if (!vp) { g_reel.len_c = -355; return; } /* 未标定车型暂用旧零点 */
+    g_reel.len_c = vp->basic_cm - (int32_t)((int64_t)g_reel.len_k * vp->raw_at_basic / 10000);
+    kTorqueCal.cyl_a1_mm2 = AREA_MM2(vp->bore_mm, 0);
+    kTorqueCal.cyl_a2_mm2 = AREA_MM2(vp->bore_mm, vp->rod_mm);
+    kTorqueCal5.cyl_a1_mm2 = kTorqueCal.cyl_a1_mm2;
+    kTorqueCal5.cyl_a2_mm2 = kTorqueCal.cyl_a2_mm2;
+    kTorqueCal.hinge_h0_cm = vp->hinge_h0_cm;
+    kTorqueCal5.hinge_h0_cm = vp->hinge_h0_cm;
+    kTorqueCal.hook_centi_t = vp->hook_centi_t;
+    kTorqueCal5.hook_centi_t = vp->hook_centi_t;
 }
 static int param_load(void)
 {
