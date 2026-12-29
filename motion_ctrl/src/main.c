@@ -982,15 +982,19 @@ static void torque_filter_apply(torque_out_t *out)
     }
 }
 
-static int calibration_ready(uint32_t now)
+static uint32_t calibration_inhibits(uint32_t now)
 {
-    return g_nmt_state == NMT_OPER && g_pressure_ready && g_torque_ok &&
-           direction.section == g_sec_state && direction.value == direction.target &&
-           g_torque.rated_valid && g_torque.pct_x100 < TORQUE_WARN_PCT &&
-           !g_fault && !g_fault_b2 && !g_over_hoist_main && !g_over_hoist_aux &&
-           !g_force_on && g_len_seen && g_ang_seen &&
-           (uint32_t)(now - g_len_last_ms) <= TORQUE_INPUT_TIMEOUT_MS &&
-           (uint32_t)(now - g_ang_last_ms) <= TORQUE_INPUT_TIMEOUT_MS;
+    if (g_nmt_state != NMT_OPER || !g_pressure_ready || !g_torque_ok ||
+        direction.section != g_sec_state || !g_torque.rated_valid ||
+        g_torque.pct_x100 >= TORQUE_WARN_PCT || (g_fault & ~0x80u) ||
+        g_fault_b2 || g_over_hoist_main || g_over_hoist_aux ||
+        !g_len_seen || !g_ang_seen ||
+        (uint32_t)(now - g_len_last_ms) > TORQUE_INPUT_TIMEOUT_MS ||
+        (uint32_t)(now - g_ang_last_ms) > TORQUE_INPUT_TIMEOUT_MS)
+        return CAL_BLOCKED;
+    /* Still reject calibration and coefficient writes for either condition. */
+    return ((g_force_on || (g_fault & 0x80u)) ? CAL_FORCE : 0u) |
+           (direction.value != direction.target ? CAL_DIRECTION : 0u);
 }
 
 static void torque_update(uint32_t now_ms)
@@ -1032,13 +1036,14 @@ static void torque_update(uint32_t now_ms)
         g_torque.level = TORQUE_LVL_NORMAL;
     }
     /* 标定锁存同一次计算，避免把两条不同步的滤波曲线拿去拟合。 */
-    if (calibration_ready(now_ms)) {
+    uint32_t inhibits = calibration_inhibits(now_ms);
+    if (!(inhibits & CAL_BLOCKED)) {
         cal_point_t point = {g_len_cm, g_ang_cdeg, g_p1_001mpa, g_p2_001mpa,
             g_p1_factory_ad, g_p2_factory_ad, g_torque.weight_centi_t,
             g_torque.weight_corr_centi_t, g_torque.rated_centi_t, (int32_t)g_torque.pct_x100,
             g_torque.amp_cm, g_torque.height_cm};
-        cal_observe(calibration_context(), &point, now_ms);
-    } else cal_observe(calibration_context(), 0, now_ms);
+        cal_observe(calibration_context(), &point, now_ms, inhibits);
+    } else cal_observe(calibration_context(), 0, now_ms, inhibits);
     if (g_torque_ok) torque_filter_apply(&g_torque);
     else {
         direction.section = 0;
@@ -1329,7 +1334,7 @@ static void sdo_handle(const uint8_t d[8])
         int changed = 0;
         uint32_t error = cal_request(idx, cmd, sub, value, g_ms_acc, calibration_context(),
                 cal_pack(cal->k_scale_permille, cal->corr_centi_t),
-                calibration_ready(g_ms_acc), &reply, &changed);
+                calibration_inhibits(g_ms_acc), &reply, &changed);
         if (error) { sdo_abort(idx, sub, error); return; }
         if (changed) calibration_apply();
         uint8_t r[4] = {(uint8_t)reply, (uint8_t)(reply >> 8),

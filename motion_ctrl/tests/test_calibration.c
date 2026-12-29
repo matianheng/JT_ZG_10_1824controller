@@ -131,7 +131,7 @@ static uint32_t reply, stamp, tag = 0xeb03a5c1;
 static int changed;
 static uint32_t req(cal_context_t c, unsigned cmd, unsigned sub, uint32_t value)
 {
-    return cal_request(CAL_FIVE, cmd, sub, value, stamp, c, active(five), 1, &reply, &changed);
+    return cal_request(CAL_FIVE, cmd, sub, value, stamp, c, active(five), 0, &reply, &changed);
 }
 
 static uint32_t open_header(void)
@@ -150,8 +150,56 @@ static void settle(void)
 {
     for (int i = 0; i < 10; ++i) {
         stamp += 100;
-        cal_observe(five, &sample, stamp);
+        cal_observe(five, &sample, stamp, 0);
     }
+}
+
+static void test_reference(void)
+{
+    blank_flash();
+    (void)cal_load(&reel);
+    stamp = UINT32_MAX - 400;
+    for (unsigned hold = 0; hold <= (CAL_FORCE | CAL_DIRECTION); ++hold) {
+        cal_reset();
+        cal_observe(five, &sample, stamp, hold);
+        uint32_t crc = open_header();
+        assert(req(five, 0x23, 0x10, tag) == 0x08000023u);
+        cal_point_t newer = sample;
+        newer.angle += 8;
+        cal_observe(five, &newer, stamp += 100, hold);
+        for (unsigned n = 0x18; n <= 0x1e; ++n) {
+            assert(!req(five, 0x43, n, tag));
+            if (n == 0x18) assert(reply == (hold | CAL_UNSTABLE));
+            if (n == 0x19) assert(reply == cal_pack(sample.length, sample.angle));
+            crc = cal_crc_word(crc, reply);
+        }
+        assert(!req(five, 0x43, 0x1f, tag) && reply == crc);
+        assert(req(five, 0x43, 0x1f, tag));
+        open_header();
+        assert(req(five, 0x23, 0x20, old5) && !writes);
+    }
+    for (int failure = 0; failure < 5; ++failure) {
+        cal_observe(five, &sample, stamp, CAL_FORCE);
+        open_header();
+        assert(req(five, 0x23, 0x10, tag));
+        if (failure == 0) assert(req(five, 0x43, 0x11, tag));
+        if (failure == 1) assert(req(five, 0x43, 0x18, tag + 1));
+        if (failure == 2) cal_invalidate_sample();
+        if (failure == 3) { settle(); assert(req(five, 0x23, 0x20, old5)); }
+        if (failure == 4) assert(req(five, 0x43, 0x19, tag));
+        assert(req(five, 0x43, 0x18, tag) && !writes);
+    }
+    cal_observe(five, &sample, stamp, CAL_FORCE);
+    cal_observe(five, &sample, stamp += 100, 0);
+    open_header();
+    assert(req(five, 0x23, 0x10, tag));
+    settle();
+    uint32_t crc = open_header();
+    assert(!req(five, 0x23, 0x20, old5));
+    assert(cal_request(CAL_FIVE, 0x23, 0x21, cal_crc_word(crc, old5), stamp,
+                       five, active(five), CAL_FORCE, &reply, &changed));
+    assert(!writes && !changed);
+    puts("reference: isolated reads, frozen point, CRC, holds, abort, no Flash writes: PASS");
 }
 
 static void test_session(void)
@@ -172,20 +220,20 @@ static void test_session(void)
     cal_point_t saturated = sample;
     saturated.p1 = 4000;
     saturated.ad1 = 2880;
-    cal_observe(five, &saturated, stamp);
+    cal_observe(five, &saturated, stamp, 0);
     open_header();
     assert(req(five, 0x23, 0x10, tag));
     settle();
     cal_point_t bad_ad = sample;
     bad_ad.ad1 = 730;
-    cal_observe(five, &bad_ad, stamp);
+    cal_observe(five, &bad_ad, stamp, 0);
     open_header();
     assert(req(five, 0x23, 0x10, tag));
     settle();
     open_header();
     assert(!req(five, 0x23, 0x10, tag));
     cal_point_t other = sample; other.raw += 2;
-    cal_observe(five, &other, stamp);
+    cal_observe(five, &other, stamp, 0);
     for (unsigned sub = 0x11; sub <= 0x17; ++sub) {
         assert(!req(five, 0x43, sub, tag));
         if (sub == 0x14) assert(reply == cal_pack(sample.raw, sample.corrected));
@@ -206,7 +254,7 @@ static void test_session(void)
     assert(req(five, 0x23, 0x21, cal_crc_word(crc, old5)) && !changed);
     assert(active(five) == old5);
     other.raw += 10;
-    cal_observe(five, &other, stamp);
+    cal_observe(five, &other, stamp, 0);
     open_header();
     assert(req(five, 0x23, 0x10, tag));
     settle();
@@ -225,5 +273,6 @@ int main(void)
     test_previous_profile();
     test_storage_faults();
     test_session();
+    test_reference();
     return 0;
 }

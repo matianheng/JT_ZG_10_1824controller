@@ -13,7 +13,7 @@
 #define STABLE_MS   800u
 
 static struct {
-    uint32_t nonce, start, crc;
+    uint32_t nonce, start, crc, reason;
     uint32_t fields[11], snapshot[6], staged;
     unsigned arm, next;
 } session;
@@ -21,7 +21,7 @@ static struct {
     cal_point_t first, latest;
     uint32_t start, last;
     unsigned arm;
-    uint32_t duty;
+    uint32_t duty, inhibits;
 } window;
 
 static uint32_t defaults(unsigned arm)
@@ -64,6 +64,11 @@ void cal_invalidate_sample(void)
     if (session.next > 0x10) session.nonce = 0;
 }
 
+static int reading_reference(void)
+{
+    return session.next >= 0x18 && session.next <= 0x1f;
+}
+
 static int near(int32_t a, int32_t b, int32_t delta)
 {
     int64_t diff = (int64_t)a - b;
@@ -72,10 +77,10 @@ static int near(int32_t a, int32_t b, int32_t delta)
 
 /* Compare with the first sample, never just the previous one (slow drift).
  * Observe before display smoothing, and only after the pressure window fills. */
-void cal_observe(cal_context_t c, const cal_point_t *p, uint32_t now)
+void cal_observe(cal_context_t c, const cal_point_t *p, uint32_t now, uint32_t inhibits)
 {
     if (session.nonce && (uint32_t)(now - session.start) > TIMEOUT_MS) session.nonce = 0;
-    if (!p || (c.arm != 5 && c.arm != 6) || !supported(c) ||
+    if (!p || (inhibits & ~(CAL_FORCE | CAL_DIRECTION)) || (c.arm != 5 && c.arm != 6) || !supported(c) ||
         p->p1 <= 0 || p->p1 >= 4000 || p->p2 < 0 || p->p2 >= 640 ||
         p->ad1 != pressure_factory_ad((uint16_t)p->p1) ||
         p->ad2 != pressure_factory_ad((uint16_t)p->p2) ||
@@ -86,8 +91,11 @@ void cal_observe(cal_context_t c, const cal_point_t *p, uint32_t now)
         cal_invalidate_sample();
         return;
     }
+    /* A hold invalidates a calibration transfer, but a frozen reference can
+     * finish while the hold persists. Hard faults invalidate both paths. */
+    if (inhibits && session.next > 0x10 && !reading_reference()) session.nonce = 0;
     const cal_point_t *f = &window.first;
-    if (window.arm != c.arm || window.duty != c.duty ||
+    if (inhibits || window.inhibits || window.arm != c.arm || window.duty != c.duty ||
         (uint32_t)(now - window.last) > FRESH_MS ||
         !near(p->length, f->length, 3) || !near(p->angle, f->angle, 30) ||
         !near(p->p1, f->p1, 10) || !near(p->p2, f->p2, 5) ||
@@ -97,15 +105,20 @@ void cal_observe(cal_context_t c, const cal_point_t *p, uint32_t now)
         window.duty = c.duty;
         window.start = now;
     }
+    window.inhibits = inhibits;
     window.latest = *p;
     window.last = now;
 }
 
-static int stable(cal_context_t c, uint32_t now)
+static void latch(void)
 {
-    return window.arm == c.arm && window.duty == c.duty &&
-        (uint32_t)(now - window.last) <= FRESH_MS &&
-        (uint32_t)(window.last - window.start) >= STABLE_MS;
+    const cal_point_t *p = &window.latest;
+    session.snapshot[0] = cal_pack(p->length, p->angle);
+    session.snapshot[1] = cal_pack(p->p1, p->p2);
+    session.snapshot[2] = cal_pack(p->ad1, p->ad2);
+    session.snapshot[3] = cal_pack(p->raw, p->corrected);
+    session.snapshot[4] = cal_pack(p->rated, p->pct);
+    session.snapshot[5] = cal_pack(p->radius, p->height);
 }
 
 static uint32_t abort_session(uint32_t code)
@@ -120,7 +133,7 @@ static uint32_t abort_session(uint32_t code)
  * candidate. CRC detects mismatched transactions; it is not authentication. */
 uint32_t cal_request(uint16_t index, uint8_t cmd, uint8_t sub, uint32_t value,
                      uint32_t now, cal_context_t c, uint32_t active,
-                     int can_sample, uint32_t *reply, int *changed)
+                     uint32_t inhibits, uint32_t *reply, int *changed)
 {
     unsigned arm = index == CAL_FIVE ? 5u : index == CAL_SIX ? 6u : 0u;
     *changed = 0;
@@ -152,10 +165,14 @@ uint32_t cal_request(uint16_t index, uint8_t cmd, uint8_t sub, uint32_t value,
     if (!session.nonce || session.arm != arm || (uint32_t)(now - session.start) > TIMEOUT_MS ||
         c.duty != session.fields[5] || session.fields[6] != cal_store.revision[i] ||
         active != session.fields[7] || cal_store.blocked) return abort_session(BAD_SESSION);
+    if (reading_reference() && ((inhibits & ~(CAL_FORCE | CAL_DIRECTION)) || cmd != 0x43))
+        return abort_session(BAD_SAMPLE);
     if (cmd == 0x43 && value == session.nonce && sub == session.next) {
         if (sub >= 1 && sub <= 11) *reply = session.fields[sub - 1];
         else if (sub >= 0x11 && sub <= 0x16) *reply = session.snapshot[sub - 0x11];
-        else if (sub == 12 || sub == 0x17) {
+        else if (sub == 0x18) *reply = session.reason;
+        else if (sub >= 0x19 && sub <= 0x1e) *reply = session.snapshot[sub - 0x19];
+        else if (sub == 12 || sub == 0x17 || sub == 0x1f) {
             *reply = session.crc;
             if (sub == 12) session.next = 0x10;
             else session.nonce = 0;
@@ -166,16 +183,25 @@ uint32_t cal_request(uint16_t index, uint8_t cmd, uint8_t sub, uint32_t value,
         return 0;
     }
     if (cmd != 0x23) return abort_session(BAD_SESSION);
-    if (!can_sample || !stable(c, now)) return abort_session(BAD_SAMPLE);
+    if ((inhibits & ~(CAL_FORCE | CAL_DIRECTION)) || window.arm != c.arm ||
+        window.duty != c.duty || (uint32_t)(now - window.last) > FRESH_MS)
+        return abort_session(BAD_SAMPLE);
+    inhibits |= window.inhibits;
+    if ((uint32_t)(window.last - window.start) < STABLE_MS) inhibits |= CAL_UNSTABLE;
+    if (inhibits) {
+        /* Keep 0x10 rejected for all clients. Only an ordered, nonce-bound
+         * read of 0x18..1F (reason, six words, CRC) can follow this refusal.
+         * Never allow a reference to be read as a normal point or staged. */
+        if (sub != 0x10 || session.next != 0x10 || value != session.nonce)
+            return abort_session(BAD_SAMPLE);
+        latch();
+        session.reason = inhibits;
+        session.next = 0x18;
+        return BAD_SAMPLE;
+    }
     *reply = value;
     if (sub == 0x10 && session.next == 0x10 && value == session.nonce) {
-        const cal_point_t *p = &window.latest;
-        session.snapshot[0] = cal_pack(p->length, p->angle);
-        session.snapshot[1] = cal_pack(p->p1, p->p2);
-        session.snapshot[2] = cal_pack(p->ad1, p->ad2);
-        session.snapshot[3] = cal_pack(p->raw, p->corrected);
-        session.snapshot[4] = cal_pack(p->rated, p->pct);
-        session.snapshot[5] = cal_pack(p->radius, p->height);
+        latch();
         session.next = 0x11;
         return 0;
     }

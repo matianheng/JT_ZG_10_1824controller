@@ -40,12 +40,18 @@ void cal_invalidate_sample(void);
 int cal_save_legacy(const cal_reel_t *reel);
 void cal_coefficients(unsigned arm, cal_context_t context, int32_t *k, int32_t *corr);
 void cal_reset(void);
-void cal_observe(cal_context_t context, const cal_point_t *point, uint32_t now);
+/* Any inhibit rejects calibration. Only bits 0..2 allow read-only diagnostics. */
+#define CAL_FORCE      1u
+#define CAL_DIRECTION  2u
+#define CAL_UNSTABLE   4u
+#define CAL_BLOCKED    8u
+void cal_observe(cal_context_t context, const cal_point_t *point, uint32_t now,
+                 uint32_t inhibits);
 
 /* Zero means ACK. Writes only take effect after the complete commit is verified. */
 uint32_t cal_request(uint16_t index, uint8_t cmd, uint8_t sub, uint32_t value,
                      uint32_t now, cal_context_t context, uint32_t active,
-                     int can_sample, uint32_t *reply, int *changed);
+                     uint32_t inhibits, uint32_t *reply, int *changed);
 static inline uint32_t cal_pack(int32_t lo, int32_t hi)
 {
     return (uint32_t)(uint16_t)lo | ((uint32_t)(uint16_t)hi << 16);

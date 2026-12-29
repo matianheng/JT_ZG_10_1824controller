@@ -114,7 +114,21 @@ int main(void)
         } else if (!strncmp(line, "BOOT", 4)) { boot(); puts("OK"); }
         else if (!strncmp(line, "WRITES", 6)) printf("%d\n", writes);
         else if (sscanf(line, "WAIT %u", &p) == 1) { g_ms_acc += p; puts("OK"); }
-        else if (!strncmp(line, "FAULT", 5)) { pressure_update(0, 200); puts("OK"); }
+        else if (sscanf(line, "FORCE %u", &p) == 1) {
+            g_force_on = p != 0;
+            g_fault = g_force_on ? 128 : 0;
+            send_pdos(g_ms_acc);
+            puts("OK");
+        } else if (!strncmp(line, "JITTER", 6)) {
+            int start = g_ang_cdeg;
+            for (int i = 0; i < 28; ++i) {
+                g_ms_acc += 100;
+                g_ang_last_ms = g_len_last_ms = g_ms_acc;
+                g_ang_cdeg = start + (i % 2) * 8;
+                send_pdos(g_ms_acc);
+            }
+            puts("OK");
+        } else if (!strncmp(line, "FAULT", 5)) { pressure_update(0, 200); puts("OK"); }
         else if (!strncmp(line, "CORRUPT", 7)) {
             cal_flash[cal_store.next - 1][8] ^= 1u; puts("OK");
         } else if (!strncmp(line, "FAIL", 4)) { fail_at = writes; puts("OK"); }
