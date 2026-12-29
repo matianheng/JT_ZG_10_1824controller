@@ -471,6 +471,7 @@ static void calibration_apply(void)
 static int param_load(void)
 {
     int loaded = cal_load(&g_reel);
+    if (g_reel.len_c == -355) g_reel.len_c = -377; /* 2026-12-29 实车: raw1016原厂8.80m, Flash旧值-355覆盖默认值 */
     calibration_apply();
     g_len_seen = g_ang_seen = 0;
     return loaded;
