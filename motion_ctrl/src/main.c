@@ -1041,10 +1041,11 @@ static void torque_update(uint32_t now_ms)
     const torque_cal_t *torque_cal = is_six ? &kTorqueCal : &kTorqueCal5;
     const torque_rated_table_t *rated_table =
         is_six ? &kRatedTable6 : (is_five ? &kRatedTable : 0);
+    /* 超角度限值也照常计算幅度/重量实时显示，不清零（2026-12-30用户要求）；
+     * 仅保留臂长物理范围与角度>0的合理性检查。报警逻辑不变。 */
     int mode_range_ok = g_len_cm >= 860 && g_ang_cdeg > 0 &&
-        !(g_ang_cdeg < 500 && g_p1_001mpa < 300) &&
-        ((is_six && g_len_cm <= 4000 && g_ang_cdeg <= 8000) ||
-         (is_five && g_len_cm <= 3380 && g_ang_cdeg <= 7500));
+        ((is_six && g_len_cm <= 4000) ||
+         (is_five && g_len_cm <= 3380));
     int inputs_fresh = g_len_seen && g_ang_seen &&
         (uint32_t)(now_ms - g_len_last_ms) <= TORQUE_INPUT_TIMEOUT_MS &&
         (uint32_t)(now_ms - g_ang_last_ms) <= TORQUE_INPUT_TIMEOUT_MS;
@@ -1061,13 +1062,8 @@ static void torque_update(uint32_t now_ms)
             g_torque.level = torque_level(g_torque.pct_x100);
         }
     }
-    /* 六节实吊拟合只覆盖空钩至含钩5.2t；超过时不发布额定/百分比。 */
-    if (g_torque_ok && is_six && g_torque.weight_corr_centi_t > 520) {
-        g_torque.rated_centi_t = 0;
-        g_torque.rated_valid = 0;
-        g_torque.pct_x100 = 0;
-        g_torque.level = TORQUE_LVL_NORMAL;
-    }
+    /* 额定不清零（2026-12-30用户要求）：重量>5.2t额定照常查表显示，
+     * 百分比/等级/超载报警照常计算。 */
     /* 标定锁存同一次计算，避免把两条不同步的滤波曲线拿去拟合。 */
     uint32_t inhibits = calibration_inhibits(now_ms);
     if (!(inhibits & CAL_BLOCKED)) {
