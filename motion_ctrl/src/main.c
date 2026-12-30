@@ -557,11 +557,11 @@ static int32_t five_residual(int32_t length, int32_t angle)
 
 static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
-    .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 21,
+    .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 22,
 };
 static const torque_rated_table_t kRatedTable6 = {
     .len_cm = kRatedLen6Cm, .amp_cm = kRatedAmp6Cm,
-    .rated_centi_t = kRated6CentiT, .n_len = 6, .n_amp = 23,
+    .rated_centi_t = kRated6CentiT, .n_len = 6, .n_amp = 24,
 };
 _Static_assert(sizeof(kRatedCentiT) / sizeof(kRatedCentiT[0]) ==
                (sizeof(kRatedLenCm) / sizeof(kRatedLenCm[0])) *

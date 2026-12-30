@@ -213,6 +213,35 @@ static int32_t rated_row_interp_clamped(const torque_rated_table_t *table,
     return -1;
 }
 
+/* 表内空格/表外（低角度大半径、高角度小半径、幅度超表尾）取最近
+ * 有效格显示（2026-12-30用户要求：查不到也要显示，不能显0装超载）。
+ * 距离按臂长/幅度 cm 平方和，tie 取较小额定偏保守。延申值100/50
+ * 是有效格，参与最近格。注意：最近格只是显示兜底，不是真实工况
+ * 额定，开超载切断前须另行区分。 */
+static int rated_nearest(const torque_rated_table_t *table,
+                         int32_t len_cm, int32_t amp_cm,
+                         int32_t *rated_centi_t)
+{
+    int64_t best_d = -1;
+    int32_t best_v = 0;
+    for (int i = 0; i < table->n_len; i++) {
+        for (int j = 0; j < table->n_amp; j++) {
+            int32_t v = table->rated_centi_t[i * table->n_amp + j];
+            if (v <= 0) continue;
+            int64_t dl = (int64_t)len_cm - table->len_cm[i];
+            int64_t da = (int64_t)amp_cm - table->amp_cm[j];
+            int64_t d = dl * dl + da * da;
+            if (best_d < 0 || d < best_d || (d == best_d && v < best_v)) {
+                best_d = d;
+                best_v = v;
+            }
+        }
+    }
+    if (best_d < 0) return TORQUE_ERR_OUT_OF_RANGE;
+    *rated_centi_t = best_v;
+    return TORQUE_OK;
+}
+
 int torque_rated_centi_t(const torque_rated_table_t *table,
                          int32_t len_cm, int32_t amp_cm,
                          int32_t *rated_centi_t)
@@ -220,22 +249,23 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
     if (!table || !table->rated_centi_t || !rated_centi_t)
         return TORQUE_ERR_OUT_OF_RANGE;
     /* 臂长差几 cm 出表（如 879 vs 表首 880）按边界查；幅度小于表首
-     * （高角度小幅度）按表首查。幅度大于表尾是真越界，拒绝。 */
+     * （高角度小幅度）按表首查。幅度大于表尾取最近格显示。 */
     if (len_cm < table->len_cm[0]) len_cm = table->len_cm[0];
     if (len_cm > table->len_cm[table->n_len - 1]) len_cm = table->len_cm[table->n_len - 1];
     if (amp_cm < table->amp_cm[0]) amp_cm = table->amp_cm[0];
     if (amp_cm > table->amp_cm[table->n_amp - 1])
-        return TORQUE_ERR_OUT_OF_RANGE;
+        return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
 
-    /* 臂长正好落在某一行：只用该行，幅度超出该行有效范围即无工况 */
+    /* 臂长正好落在某一行：只用该行，幅度超出该行有效范围取最近格 */
     for (int i = 0; i < table->n_len; i++) {
         if (len_cm == table->len_cm[i]) {
             int32_t amp_min = 0, amp_max = 0;
             if (rated_row_range(table, i, &amp_min, &amp_max) != 0 ||
                 amp_cm < amp_min || amp_cm > amp_max)
-                return TORQUE_ERR_OUT_OF_RANGE;
+                return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
             int32_t v = rated_row_interp_clamped(table, i, amp_cm);
-            if (v <= 0) return TORQUE_ERR_OUT_OF_RANGE;
+            if (v <= 0)
+                return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
             *rated_centi_t = v;
             return TORQUE_OK;
         }
@@ -243,7 +273,7 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
 
     int xi = find_bracket(table->len_cm, table->n_len, len_cm);
     int yi = find_bracket(table->amp_cm, table->n_amp, amp_cm);
-    if (xi < 0 || yi < 0) return TORQUE_ERR_OUT_OF_RANGE;
+    if (xi < 0 || yi < 0) return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
     const int32_t *v = table->rated_centi_t;
     if (v[xi * table->n_amp + yi] > 0 && v[xi * table->n_amp + yi + 1] > 0 &&
         v[(xi + 1) * table->n_amp + yi] > 0 &&
@@ -252,7 +282,7 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
                            table->amp_cm, table->n_amp,
                            table->rated_centi_t,
                            len_cm, amp_cm, rated_centi_t) != 0)
-            return TORQUE_ERR_OUT_OF_RANGE;
+            return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
         return TORQUE_OK;
     }
 
@@ -262,18 +292,18 @@ int torque_rated_centi_t(const torque_rated_table_t *table,
      * 把整个插值拒了）。回退分两侧：幅度超短行上限（低角度侧）取
      * 两行钳幅插值的较小者，即长行值，偏保守；幅度低于长行下限
      * （高角度侧）按臂长比例在两行钳幅值间插值，避免跨行时额定
-     * 跳变。幅度两行都不覆盖才是真无工况，拒绝。 */
+     * 跳变。幅度两行都不覆盖取最近格显示。 */
     {
         int32_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
         if (rated_row_range(table, xi, &lo0, &hi0) != 0 ||
             rated_row_range(table, xi + 1, &lo1, &hi1) != 0)
-            return TORQUE_ERR_OUT_OF_RANGE;
+            return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
         int in0 = (amp_cm >= lo0 && amp_cm <= hi0);
         int in1 = (amp_cm >= lo1 && amp_cm <= hi1);
-        if (!in0 && !in1) return TORQUE_ERR_OUT_OF_RANGE;
+        if (!in0 && !in1) return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
         int32_t r0 = rated_row_interp_clamped(table, xi, amp_cm);
         int32_t r1 = rated_row_interp_clamped(table, xi + 1, amp_cm);
-        if (r0 <= 0 || r1 <= 0) return TORQUE_ERR_OUT_OF_RANGE;
+        if (r0 <= 0 || r1 <= 0) return rated_nearest(table, len_cm, amp_cm, rated_centi_t);
         if (amp_cm > hi0) {
             *rated_centi_t = r0 < r1 ? r0 : r1;
         } else {
@@ -333,11 +363,10 @@ int torque_eval(const torque_cal_t *cal,
     out->weight_corr_centi_t = torque_apply_corr(cal, grid,
                                                 out->weight_centi_t,
                                                 len_cm, angle_centi_deg);
-    /* 额定查不到（真无工况/负低角度幅度超表）额定显0、百分比0，
-     * 但实际重量与幅度/高度照常上报，且等级置报警不装正常
-     * （2026-12-30用户要求）；调用方据 rated_valid=0 置报警位。
-     * 注意：开超载切断前必须把 rated_valid=0 当故障处理，不能按
-     * pct=0 放行危险动作。 */
+    /* 额定表空格/表外由 torque_rated_centi_t 取最近有效格显示
+     * （含电气延申值，2026-12-30用户要求），rated_valid 正常置1；
+     * 仅无表/表全空才 rated_valid=0、等级报警。注意：最近格不是
+     * 真实工况额定，开超载切断前须另行区分，不能据此放行。 */
     if (table &&
         torque_rated_centi_t(table, len_cm, out->amp_cm,
                              &out->rated_centi_t) == TORQUE_OK) {
@@ -432,9 +461,9 @@ int main(void)
         rc = torque_rated_centi_t(&t, 2000, 750, &rv); /* 臂长按边界钳位 */
         printf("rated length clamp rc=%d value=%d expect 250\n", rc, rv);
         if (rc != TORQUE_OK || rv != 250) fails++;
-        rc = torque_rated_centi_t(&t, 1250, 1200, &rv); /* 幅度超过表尾 */
-        printf("rated out-of-range rc=%d expect %d\n", rc, TORQUE_ERR_OUT_OF_RANGE);
-        if (rc != TORQUE_ERR_OUT_OF_RANGE) fails++;
+        rc = torque_rated_centi_t(&t, 1250, 1200, &rv); /* 幅度超过表尾取最近格(1000,1000)=100 */
+        printf("rated nearest rc=%d value=%d expect rc=0 value=100\n", rc, rv);
+        if (rc != TORQUE_OK || rv != 100) fails++;
     }
     if (torque_level(8999) != TORQUE_LVL_NORMAL) fails++;
     if (torque_level(9000) != TORQUE_LVL_WARN) fails++;
