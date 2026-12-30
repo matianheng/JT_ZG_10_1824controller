@@ -25,10 +25,11 @@ static const int32_t kCos10000[91] = {
     1736, 1564, 1392, 1219, 1045, 872, 698, 523, 349, 175, 0
 };
 
-/* 角度（0.01°，0~9000）→ cos×10000，整度查表 + 尾数线性插值 */
+/* 角度（0.01°，-9000~9000）→ cos×10000，整度查表 + 尾数线性插值；
+ * cos 为偶函数，负角度取绝对值，幅度随负角度实时变化不清零。 */
 static int32_t cos_10000(int32_t angle_centi_deg)
 {
-    if (angle_centi_deg < 0) angle_centi_deg = 0;
+    if (angle_centi_deg < 0) angle_centi_deg = -angle_centi_deg;
     if (angle_centi_deg > 9000) angle_centi_deg = 9000;
     int32_t deg = angle_centi_deg / 100;
     int32_t frac = angle_centi_deg % 100; /* 0~99 */
@@ -38,9 +39,10 @@ static int32_t cos_10000(int32_t angle_centi_deg)
     return c0 + (c1 - c0) * frac / 100;
 }
 
-/* sin(θ) = cos(90°−θ) */
+/* sin(θ) = cos(90°−θ)；sin 为奇函数，负角度高度实时下减不清零。 */
 static int32_t sin_10000(int32_t angle_centi_deg)
 {
+    if (angle_centi_deg < 0) return -sin_10000(-angle_centi_deg);
     return cos_10000(9000 - angle_centi_deg);
 }
 
@@ -310,8 +312,9 @@ int torque_eval(const torque_cal_t *cal,
 {
     if (!cal || !out) return TORQUE_ERR_NO_INPUT;
     if (len_cm <= 0) return TORQUE_ERR_NO_INPUT;
-    /* 负角度（-1.2° 实车）/超90°钳到边界算，不整帧清零 */
-    if (angle_centi_deg < 0) angle_centi_deg = 0;
+    /* 负/低角度（-1.1° 实车）也照算幅度/高度/重量实时显示，不清零
+     * （2026-12-30用户要求）；仅钳物理合理范围防传感器垃圾值。 */
+    if (angle_centi_deg < -1000) angle_centi_deg = -1000;
     if (angle_centi_deg > 8500) angle_centi_deg = 8500;
     out->amp_cm = torque_amplitude_cm(len_cm, angle_centi_deg, cal->hinge_d_cm);
     out->height_cm = torque_height_cm(len_cm, angle_centi_deg, cal->hinge_h0_cm);
@@ -330,8 +333,9 @@ int torque_eval(const torque_cal_t *cal,
     out->weight_corr_centi_t = torque_apply_corr(cal, grid,
                                                 out->weight_centi_t,
                                                 len_cm, angle_centi_deg);
-    /* 额定查不到（真无工况）只让额定/百分比无效，实际重量与幅度/
-     * 高度照常上报，不再整屏变 0（2026-12-12 实车伸臂变 0 教训）。
+    /* 额定查不到（真无工况/负低角度幅度超表）额定显0、百分比0，
+     * 但实际重量与幅度/高度照常上报，且等级置报警不装正常
+     * （2026-12-30用户要求）；调用方据 rated_valid=0 置报警位。
      * 注意：开超载切断前必须把 rated_valid=0 当故障处理，不能按
      * pct=0 放行危险动作。 */
     if (table &&
@@ -340,8 +344,12 @@ int torque_eval(const torque_cal_t *cal,
         out->rated_valid = 1;
         out->pct_x100 = torque_pct_x100(out->weight_corr_centi_t,
                                        out->rated_centi_t);
+    } else {
+        out->rated_centi_t = 0;
+        out->pct_x100 = 0;
     }
-    out->level = torque_level(out->pct_x100);
+    out->level = out->rated_valid ? torque_level(out->pct_x100)
+                                   : TORQUE_LVL_ALARM;
     return TORQUE_OK;
 }
 

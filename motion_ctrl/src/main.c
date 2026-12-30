@@ -551,7 +551,7 @@ static int32_t five_residual(int32_t length, int32_t angle)
 {
     int32_t corr = torque_grid_delta(&kCorrGrid5, length, angle);
     /* Match the executed Muse expression: below 25 degrees, independent of length. */
-    if (angle < 2500) corr -= 25 * (2500 - angle) / 2500;
+    if (angle < 2500) corr -= 25 * (2500 - (angle > 0 ? angle : 0)) / 2500; /* 负角度不外推残差 */
     return corr;
 }
 
@@ -1149,9 +1149,10 @@ static void torque_update(uint32_t now_ms)
     const torque_cal_t *torque_cal = is_six ? &kTorqueCal : &kTorqueCal5;
     const torque_rated_table_t *rated_table =
         is_six ? &kRatedTable6 : (is_five ? &kRatedTable : 0);
-    /* 超角度限值也照常计算幅度/重量实时显示，不清零（2026-12-30用户要求）；
-     * 仅保留臂长物理范围与角度>0的合理性检查。报警逻辑不变。 */
-    int mode_range_ok = g_len_cm >= 860 && g_ang_cdeg > 0 &&
+    /* 负/低角度与超角度限值也照常计算幅度/高度/重量实时显示，不清零
+     * （2026-12-30用户要求，实车-1.1°全0）；仅保留臂长物理范围与
+     * 角度>=-10°的合理性检查。额定查不到显0但报警（见下）。 */
+    int mode_range_ok = g_len_cm >= 860 && g_ang_cdeg >= -1000 &&
         ((is_six && g_len_cm <= 4000) ||
          (is_five && g_len_cm <= 3380));
     int inputs_fresh = g_len_seen && g_ang_seen &&
@@ -1193,9 +1194,11 @@ static void send_pdos(uint32_t now_ms)
 {
     uint8_t d[8];
     torque_update(now_ms);
-    /* 故障帧与本轮 0x298 使用同一份重量。 */
-    g_fault = (uint8_t)((g_fault & ~1u) | (g_torque_ok && g_torque.rated_valid &&
-                                         g_torque.pct_x100 >= TORQUE_ALARM_PCT));
+    /* 故障帧与本轮 0x298 使用同一份重量。额定查不到显0但报警，
+     * 不按百分比0装正常（2026-12-30用户要求）。 */
+    g_fault = (uint8_t)((g_fault & ~1u) | (g_torque_ok &&
+                                         (!g_torque.rated_valid ||
+                                          g_torque.pct_x100 >= TORQUE_ALARM_PCT)));
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
     d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
     d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
@@ -1812,8 +1815,8 @@ int main(void)
            主机/0x192超时屏无对应位, 不再塞进故障帧。 */
         g_fault = 0;
         g_fault_b2 = 0;
-        if (g_torque_ok && g_torque.rated_valid && g_torque.pct_x100 >= 10000u)
-            g_fault |= (1u << 0);
+        if (g_torque_ok && (!g_torque.rated_valid || g_torque.pct_x100 >= 10000u))
+            g_fault |= (1u << 0); /* 额定查不到显0但报警 */
         if (over_hoist) g_fault |= (1u << 2);
         if (g_force_on) g_fault |= (1u << 7);
         if (ms >= 100u) {
