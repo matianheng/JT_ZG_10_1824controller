@@ -847,25 +847,133 @@ static uint16_t pressure_p1_factory(uint16_t local_p)
 }
 
 /* Direction compensation is independent of the display filter. Keep the last
- * direction at rest, including during a K/C commit. Never carry it across arms. */
+ * direction at rest, including during a K/C commit. Never carry it across arms.
+ *
+ * 2026-12-30 方向状态机（Codex 回放参数）：旧判法逐帧角度差 >0.05° 就翻转
+ * 落幅补偿 +0.35t，静止时角度抖动（峰峰约 0.22°）误判起/落幅，30 秒内
+ * 补偿变 99 次、重量跳 280kg。新判法“有证据才切换”：
+ *   - 最近 3 个有效角度的因果中值，与 1.0 秒前中值作差（趋势窗）；
+ *   - 死区 0.30°：差 >= +0.30° 为起幅候选，<= -0.30° 为落幅候选，
+ *     死区内无新方向证据，保持已确认补偿（停稳不翻转）；
+ *   - 连续 3 个新鲜、同号、过死区的趋势窗才确认切换，中断清计数，
+ *     反向从 1 重计；同一角度帧不重复计数；
+ *   - 补偿量 +0.35t 与爬升步长 0.05t/周期不变，只改方向判定。
+ * 上电、切臂、切车型、输入故障/超时均清除方向状态，不继承旧工况。 */
+#define DIR_TREND_MS       1000u  /* 趋势窗：与 1.0 秒前中值作差 */
+#define DIR_TREND_MAX_MS   1300u  /* 参考中值最旧允许年龄，超了不算证据 */
+#define DIR_DEADBAND_CDEG  30     /* 死区 0.30°，单位 0.01° */
+#define DIR_CONFIRM_N      3u     /* 连续同号候选确认次数 */
+#define DIR_GAP_MAX_MS     350u   /* 角度帧间隔超此值视为中断，清历史/计数 */
+#define DIR_HIST_N         160u   /* 中值环形历史（10ms 帧率下仍够 1 秒窗） */
+#define DIR_COMP_CENTI_T   35     /* 落幅补偿 +0.35t，不变 */
+#define DIR_RAMP_CENTI_T   5      /* 爬升步长 0.05t/周期，不变 */
+
+static int32_t median3(int32_t a, int32_t b, int32_t c);
+
 static struct {
-    int32_t angle, value, target;
-    uint8_t section;
+    int32_t value, target;              /* 当前补偿 / 目标补偿，0.01t */
+    uint8_t section;                    /* 0=未确认（上电/清状态后） */
+    int32_t raw[3];                     /* 最近 3 个有效角度，0.01° */
+    uint8_t raw_count, raw_next;
+    struct { uint32_t ms; int32_t med; } hist[DIR_HIST_N];
+    uint8_t hist_head, hist_count;      /* head 为下一次写入位置 */
+    int8_t confirm_sign;                /* +1 起幅候选 / -1 落幅候选 / 0 无 */
+    uint8_t confirm_count;
+    uint32_t last_sample_ms;
+    uint8_t have_sample;
 } direction;
 
-static int32_t direction_correction(uint8_t section, int32_t angle)
+static void direction_reset(void)
+{
+    direction.value = direction.target = 0;
+    direction.section = 0;
+    direction.raw_count = direction.raw_next = 0;
+    direction.hist_head = direction.hist_count = 0;
+    direction.confirm_sign = 0;
+    direction.confirm_count = 0;
+    direction.have_sample = 0;
+}
+
+/* 喂一个新鲜角度样本（sample_ms 为该角度帧到达时刻）。无新证据时
+ * target 保持不变，即停稳保持已确认补偿，重量其余部分照常实时算。 */
+static void direction_sample(int32_t angle, uint32_t sample_ms)
+{
+    if (direction.have_sample) {
+        uint32_t gap = sample_ms - direction.last_sample_ms;
+        if (gap == 0) return;           /* 同一帧不重复计数 */
+        if (gap > DIR_GAP_MAX_MS) {     /* 中断：趋势窗作废，重新积累 */
+            direction.raw_count = direction.raw_next = 0;
+            direction.hist_head = direction.hist_count = 0;
+            direction.confirm_sign = 0;
+            direction.confirm_count = 0;
+        }
+    }
+    direction.last_sample_ms = sample_ms;
+    direction.have_sample = 1;
+
+    direction.raw[direction.raw_next] = angle;
+    direction.raw_next = (uint8_t)((direction.raw_next + 1u) % 3u);
+    if (direction.raw_count < 3u) ++direction.raw_count;
+    if (direction.raw_count < 3u) return;
+    int32_t med = median3(direction.raw[0], direction.raw[1], direction.raw[2]);
+
+    /* 找年龄 >=1.0 秒且最接近 1.0 秒的历史中值作参考（写入本样本之前找）。 */
+    int32_t ref = 0;
+    int32_t ref_age = 0;
+    int have_ref = 0;
+    for (uint8_t i = 0; i < direction.hist_count; i++) {
+        uint8_t idx = (uint8_t)((direction.hist_head + DIR_HIST_N - 1u - i) % DIR_HIST_N);
+        int32_t age = (int32_t)(sample_ms - direction.hist[idx].ms);
+        if (age >= (int32_t)DIR_TREND_MS && age <= (int32_t)DIR_TREND_MAX_MS &&
+            (!have_ref || age < ref_age)) {
+            ref = direction.hist[idx].med;
+            ref_age = age;
+            have_ref = 1;
+        }
+    }
+    direction.hist[direction.hist_head].ms = sample_ms;
+    direction.hist[direction.hist_head].med = med;
+    direction.hist_head = (uint8_t)((direction.hist_head + 1u) % DIR_HIST_N);
+    if (direction.hist_count < DIR_HIST_N) ++direction.hist_count;
+
+    if (!have_ref) {                    /* 历史不足 1 秒，无证据 */
+        direction.confirm_sign = 0;
+        direction.confirm_count = 0;
+        return;
+    }
+    int32_t delta = med - ref;
+    int8_t candidate = delta >= DIR_DEADBAND_CDEG ? 1 :
+                       delta <= -DIR_DEADBAND_CDEG ? -1 : 0;
+    if (candidate == 0) {               /* 死区内：无新证据，保持补偿 */
+        direction.confirm_sign = 0;
+        direction.confirm_count = 0;
+        return;
+    }
+    if (candidate == direction.confirm_sign) {
+        if (direction.confirm_count < DIR_CONFIRM_N) ++direction.confirm_count;
+    } else {
+        direction.confirm_sign = candidate;
+        direction.confirm_count = 1;
+    }
+    if (direction.confirm_count >= DIR_CONFIRM_N)
+        direction.target = candidate < 0 ? DIR_COMP_CENTI_T : 0;
+}
+
+static int32_t direction_correction(uint8_t section, int32_t angle,
+                                    uint32_t sample_ms)
 {
     if (direction.section != section) {
+        direction_reset();              /* 上电/切臂：清方向状态 */
         direction.section = section;
-        direction.angle = angle;
-        direction.value = direction.target = 0;
     }
-    int32_t delta = angle - direction.angle;
-    direction.angle = angle;
-    if (delta < -5) direction.target = 35;
-    else if (delta > 5) direction.target = 0;
-    if (direction.value < direction.target) direction.value += 5;
-    else if (direction.value > direction.target) direction.value -= 5;
+    direction_sample(angle, sample_ms);
+    if (direction.value < direction.target) {
+        direction.value += DIR_RAMP_CENTI_T;
+        if (direction.value > direction.target) direction.value = direction.target;
+    } else if (direction.value > direction.target) {
+        direction.value -= DIR_RAMP_CENTI_T;
+        if (direction.value < direction.target) direction.value = direction.target;
+    }
     return direction.value;
 }
 
@@ -954,7 +1062,7 @@ static void pressure_update(uint16_t r1, uint16_t r2)
     g_p2_sample_fault = (g_p2_raw == 0);
     g_pressure_ready = p1.count == PRESSURE_WINDOW && p2.count == PRESSURE_WINDOW;
     if (changed || g_p1_sample_fault || g_p2_sample_fault) {
-        direction.section = 0;
+        direction_reset();
         if (changed) cal_reset();
         else cal_invalidate_sample();
         /* 两次 PDO 之间也可能已切臂或发生过短暂故障。 */
@@ -1055,7 +1163,7 @@ static void torque_update(uint32_t now_ms)
                     g_len_cm, g_ang_cdeg, &g_torque) == TORQUE_OK;
     if (g_torque_ok) {
         if (is_five) g_torque.weight_corr_centi_t += five_residual(g_len_cm, g_ang_cdeg);
-        g_torque.weight_corr_centi_t += direction_correction(g_sec_state, g_ang_cdeg);
+        g_torque.weight_corr_centi_t += direction_correction(g_sec_state, g_ang_cdeg, g_ang_last_ms);
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
                                                 g_torque.rated_centi_t);
@@ -1075,7 +1183,7 @@ static void torque_update(uint32_t now_ms)
     } else cal_observe(calibration_context(), 0, now_ms, inhibits);
     if (g_torque_ok) torque_filter_apply(&g_torque);
     else {
-        direction.section = 0;
+        direction_reset();
         torque_filter_reset();
     }
 }
@@ -1197,7 +1305,7 @@ static void sdo_store(uint16_t idx, uint8_t sub, uint32_t val)
         break;
     case 0x2010u: if (g_duty != val) { g_duty = val; calibration_apply(); } break;
     case 0x2011u: if (g_struct != val) { g_struct = val; calibration_apply(); } break;
-    case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; vehicle_reel_apply(); calibration_apply(); } break;
+    case 0x2022u: if (g_vehicle != (val & 0xFFu)) { g_vehicle = val & 0xFFu; direction_reset(); vehicle_reel_apply(); calibration_apply(); } break; /* 切车型清方向状态 */
     default: break;
     }
     (void)sub;
@@ -1440,7 +1548,7 @@ static void nmt_handle(const uint8_t d[8], uint8_t dlc)
     uint8_t nid = d[1];
     if (nid != 0 && nid != NODE_ID) return;
     if (cmd == 0x02u || cmd == 0x80u) {
-        direction.section = 0;
+        direction_reset();
         torque_filter_reset();
         cal_reset();
     }
