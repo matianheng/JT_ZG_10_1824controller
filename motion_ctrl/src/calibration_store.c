@@ -33,7 +33,9 @@ static uint32_t sensor_vehicle;
 
 static int flash_ready(void)
 {
-    for (unsigned left = 100000; left; --left)
+    /* 32-bit program is tens of us; 2M polls is a generous >10 ms bound
+     * even at full clock, so a timeout here means BSY really is stuck. */
+    for (unsigned left = 2000000; left; --left)
         if (!(FMC(12) & FMC_BUSY)) return 1;
     return 0;
 }
@@ -49,14 +51,22 @@ static int sector11_writable(void)
     return (FMC(20) & (1u << 27)) != 0;
 }
 
-/* VDD 2.7..3.6 V, 32-bit parallelism. Never carry an erase bit into CTRL.
- * APM32F407 errata: with prefetch/I-cache/D-cache enabled, an interrupt
- * during flash program can run abnormally -- mask interrupts and disable
- * prefetch + both caches (with reset) for each word, restore afterwards.
- * Each word is one atomic unlock/program/lock sequence. */
+/* Abort low byte: FMC error bits (0xF2 mask) when the controller reports
+ * them, otherwise a stage code so the byte is never 0x00 on failure:
+ * A1 entry BSY stuck, A2 target not erased, A3 unlock failed,
+ * A4 program BSY timeout, A5 readback mismatch, 10 sector11 WRP.
+ * Sector 11 of the 1 MB part is 0x080E0000 (128 KB), cal_flash base.
+ * Parallelism x16 (PSIZE=01, valid VDD 2.1..3.6 V) instead of x32
+ * (2.7..3.6 V): same result at 3.3 V, no failure if VDD sags.
+ * Success does NOT require SR.EOP: on this part EOP was observed clear
+ * (status low byte 0x00) after program, so requiring it failed every
+ * save; BSY clear + no error bits + readback match is the criterion.
+ * APM32F407 errata: mask interrupts and disable prefetch + both caches
+ * (with reset) for each word, restore afterwards. */
 static int program_word(volatile uint32_t *address, uint32_t value)
 {
-    if (!flash_ready() || *address != ERASED) return 0;
+    if (!flash_ready()) { last_flash_status = 0xA1u; return 0; }
+    if (*address != ERASED) { last_flash_status = 0xA2u; return 0; }
     if (value == ERASED) return 1;
     if (!sector11_writable()) { last_flash_status = 1u << 4; return 0; }
     uint32_t primask = 0; (void)primask;
@@ -69,22 +79,46 @@ static int program_word(volatile uint32_t *address, uint32_t value)
     }
     int ok = 0;
     uint32_t acr = FMC(0);
-    if (!(FMC(16) & FMC_LOCK)) {
+    if (FMC(16) & FMC_LOCK) {
+        last_flash_status = 0xA3u;
+    } else {
         /* PRFTEN(8) ICEN(9) DCEN(10) off, then ICRST(11)/DCRST(12) pulse. */
         FMC(0) = acr & ~((1u << 8) | (1u << 9) | (1u << 10));
         FMC(0) |= (1u << 11) | (1u << 12);
         FMC(0) &= ~((1u << 11) | (1u << 12));
-        FMC(12) = FMC_ERRORS | 1u;
-        FMC(16) = (2u << 8) | 1u;
-        *address = value;
+        ok = 1;
+        for (unsigned half = 0; half < 2 && ok; ++half) {
+            FMC(12) = FMC_ERRORS | 1u;      /* clear stale errors + EOP */
+            FMC(16) = (1u << 8) | 1u;       /* PSIZE=x16, PG=1 */
 #if defined(__arm__) || defined(__thumb__)
-        __asm volatile ("dsb" ::: "memory");
+            __asm volatile ("dsb" ::: "memory");
 #endif
-        int ready = flash_ready();
-        uint32_t status = FMC(12);
-        last_flash_status = status;
-        if (ready) FMC(16) = FMC_LOCK;
-        ok = ready && (status & (FMC_ERRORS | 1u)) == 1u && *address == value;
+            ((volatile uint16_t *)address)[half] =
+                (uint16_t)(value >> (16u * half));
+#if defined(__arm__) || defined(__thumb__)
+            __asm volatile ("dsb" ::: "memory");
+#endif
+            if (!flash_ready()) {
+                last_flash_status = 0xA4u;
+                ok = 0;
+            } else if (FMC(12) & FMC_ERRORS) {
+                last_flash_status = FMC(12) & 0xffu;
+                ok = 0;
+            }
+        }
+        FMC(16) = FMC_LOCK;
+        if (ok) {
+            /* Drop any cached line before trusting the readback. */
+            FMC(0) |= (1u << 12);
+            FMC(0) &= ~(1u << 12);
+#if defined(__arm__) || defined(__thumb__)
+            __asm volatile ("dsb\n\tisb" ::: "memory");
+#endif
+            if (*address != value) {
+                last_flash_status = 0xA5u;
+                ok = 0;
+            }
+        }
         FMC(0) = acr;
     }
 #if defined(__arm__) || defined(__thumb__)

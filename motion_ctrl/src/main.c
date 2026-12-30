@@ -1501,7 +1501,8 @@ static void sdo_handle(const uint8_t d[8])
             if (saved != 1) {
                 /* 0=系数无效 06090030; -1=Flash容量/UID 06060001;
                  * -2=写入校验 060600xx, xx=FMC status (bit4=扇区11写保护
-                 * WRPERR, bit5=PGAERR, bit6=PGPERR, bit7=PGSERR, bit1=OPERR) */
+                 * WRPERR, bit5=PGAERR, bit6=PGPERR, bit7=PGSERR, bit1=OPERR; A1=BSY stuck A2=not erased
+                 * A3=unlock A4=program timeout A5=readback mismatch) */
                 sdo_abort(idx, sub, saved == 0 ? 0x06090030u :
                           saved == -1 ? 0x06060001u :
                           0x06060000u | (cal_flash_status() & 0xffu)); return;
