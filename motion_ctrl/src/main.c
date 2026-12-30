@@ -1496,8 +1496,11 @@ static void sdo_handle(const uint8_t d[8])
         else if (sub == 3u) pending.ang_k = (int32_t)value;
         else if (sub == 4u) pending.ang_c = (int32_t)value;
         else if (sub == 5u) {
-            if (!cal_sensor_save(&pending, g_vehicle)) {
-                sdo_abort(idx, sub, 0x06060000u); return;
+            int saved = cal_sensor_save(&pending, g_vehicle);
+            if (saved != 1) {
+                /* 0=系数无效 06090030; -1=Flash容量/UID 06060001; -2=写入校验 06060000 */
+                sdo_abort(idx, sub, saved == 0 ? 0x06090030u :
+                          saved == -1 ? 0x06060001u : 0x06060000u); return;
             }
             g_reel = pending;
         } else { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }

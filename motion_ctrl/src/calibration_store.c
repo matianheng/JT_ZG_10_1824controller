@@ -304,15 +304,25 @@ int cal_save_legacy(const cal_reel_t *reel)
 
 uint32_t cal_sensor_vehicle(void) { return sensor_vehicle; }
 
+/* Return 1 ok, 0 invalid coefficients, -1 storage hardware/identity fault,
+ * -2 flash program/verify fault. Sensor records are append-only and must not
+ * be rejected merely because cal_store.blocked was set by an unrelated legacy
+ * or weight-calibration record (slot 0, gaps, old profiles): scan for the
+ * first blank slot instead of trusting cal_store.next. */
 int cal_sensor_save(const cal_reel_t *reel, uint32_t vehicle)
 {
-    if (cal_store.blocked || !valid_reel(reel) || !vehicle) return 0;
+    if (!valid_reel(reel) || !vehicle) return 0;
+#ifndef CAL_TEST
+    if (cal_flash_kb != 1024u) return -1;
+#endif
+    if (blank(cal_store.uid, 3) ||
+        !(cal_store.uid[0] | cal_store.uid[1] | cal_store.uid[2])) return -1;
     if (sensor_vehicle == vehicle && !memcmp(reel, &sensor_reel, sizeof(*reel)))
         return 1;
-    if (cal_store.next >= CAL_SLOTS) return 0;
-    unsigned slot = cal_store.next;
+    unsigned slot = 1;
+    while (slot < CAL_SLOTS && !blank(cal_flash[slot], CAL_WORDS)) ++slot;
+    if (slot >= CAL_SLOTS) return -2;
     volatile uint32_t *dst = cal_flash[slot];
-    if (!blank(dst, CAL_WORDS)) { cal_store.blocked = 1; return 0; }
     uint32_t record[CAL_WORDS] = {SENSOR_MAGIC, vehicle, cal_store.uid[0],
         cal_store.uid[1], cal_store.uid[2], (uint32_t)reel->len_k,
         (uint32_t)reel->len_c, slot, (uint32_t)reel->ang_k,
@@ -322,11 +332,11 @@ int cal_sensor_save(const cal_reel_t *reel, uint32_t vehicle)
         if ((record[w] != ERASED && !program_word(dst + w, record[w])) ||
             dst[w] != record[w]) {
             cal_store.blocked = 1;
-            return 0;
+            return -2;
         }
     }
-    if (!valid_sensor(slot)) { cal_store.blocked = 1; return 0; }
-    cal_store.next++;
+    if (!valid_sensor(slot)) { cal_store.blocked = 1; return -2; }
+    if (cal_store.next <= slot) cal_store.next = slot + 1;
     sensor_reel = *reel;
     sensor_vehicle = vehicle;
     current_reel = *reel;
