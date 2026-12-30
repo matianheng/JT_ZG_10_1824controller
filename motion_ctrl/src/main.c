@@ -490,6 +490,7 @@ static void vehicle_reel_apply(void)
         g_reel.len_k = vp->len_k;
         g_reel.len_c = vp->basic_cm - (int32_t)((int64_t)g_reel.len_k * vp->raw_at_basic / 10000);
         g_reel.ang_k = 2429;
+        g_reel.ang_c = -943 + vp->ang_corr_cdeg; /* 无传感器标定时角度截距须含车型修正-140, 否则角度偏高1.4deg致空钩偏大 */
         }
     kTorqueCal.cyl_a1_mm2 = AREA_MM2(vp->bore_mm, 0);
     kTorqueCal.cyl_a2_mm2 = AREA_MM2(vp->bore_mm, vp->rod_mm);
@@ -566,7 +567,7 @@ static int32_t five_residual(int32_t length, int32_t angle)
  * 0.552->0.428t(76deg极端点仍偏高, 力臂近零不靠此修正)。 */
 static int32_t six_residual(int32_t length, int32_t angle)
 {
-    int32_t corr = 12;
+    int32_t corr = 20; /* 2026-12-30下午空钩仍偏大, 基础12->20, 封顶40不变防带载低报 */
     if (angle < 3500) {
         int32_t a = angle > 0 ? angle : 0;
         corr += 30 * (3500 - a) / 3500;
@@ -1491,6 +1492,19 @@ static void sdo_handle(const uint8_t d[8])
     if (idx == 0x20D7u) {  /* 传感器两点标定: 01 len_k 02 len_c 03 ang_k 04 ang_c 05 提交存Flash */
         static cal_reel_t pending;
         uint32_t value = v[0] | ((uint32_t)v[1]<<8) | ((uint32_t)v[2]<<16) | ((uint32_t)v[3]<<24);
+        if (cmd == 0x43u) { /* 回读当前生效系数供屏回显: 01..04系数 05已存车型(0=未存) */
+            int32_t rv;
+            if (sub == 1u) rv = g_reel.len_k;
+            else if (sub == 2u) rv = g_reel.len_c;
+            else if (sub == 3u) rv = g_reel.ang_k;
+            else if (sub == 4u) rv = g_reel.ang_c;
+            else if (sub == 5u) rv = (int32_t)cal_sensor_vehicle();
+            else { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
+            uint8_t r[4] = {(uint8_t)rv, (uint8_t)((uint32_t)rv >> 8),
+                            (uint8_t)((uint32_t)rv >> 16), (uint8_t)((uint32_t)rv >> 24)};
+            sdo_reply(0x43u, idx, sub, r);
+            return;
+        }
         if (cmd != 0x23u) { sdo_abort(idx, sub, SDO_ABORT_CMD); return; }
         if (sub == 1u) pending.len_k = (int32_t)value;
         else if (sub == 2u) pending.len_c = (int32_t)value;
@@ -1507,7 +1521,7 @@ static void sdo_handle(const uint8_t d[8])
                           saved == -1 ? 0x06060001u :
                           0x06060000u | (cal_flash_status() & 0xffu)); return;
             }
-            g_reel = pending;
+            g_reel = pending; direction_reset(); torque_filter_reset(); g_torque_ok = 0;
         } else { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
         sdo_reply(0x60u, idx, sub, v);
         return;
@@ -1563,6 +1577,8 @@ static void sdo_handle(const uint8_t d[8])
         if (idx == 0x1011u && (sub == 0u || sub == 1u)) {
             if (cmd == 0x23u && d[4] == 'l' && d[5] == 'o' && d[6] == 'a' && d[7] == 'd') {
                 if (cal_reload(&g_reel, sub == 1u)) {
+                    vehicle_reel_apply(); /* 重载后重套车型/传感器标定, 防旧Flash值覆盖已存标定 */
+                    direction_reset();
                     calibration_apply();
                     sdo_reply(0x60u, idx, sub, v);
                 } else sdo_abort(idx, sub, 0x06060000u);
