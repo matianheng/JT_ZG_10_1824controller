@@ -4,6 +4,7 @@
 #include <string.h>
 
 #define LEGACY_MAGIC 0x4a544331u
+#define SENSOR_MAGIC 0x4a544333u
 #define MAGIC        0x4a544332u
 #define PREVIOUS_PROFILE 0x4a540201u   /* earlier development K/C and pressure scale */
 #define LINEAR_PROFILE   0x4a540202u   /* before Muse directional compensation */
@@ -122,6 +123,32 @@ static int valid_reel(const cal_reel_t *r)
            r->ang_c >= INT16_MIN && r->ang_c <= INT16_MAX;
 }
 
+/* Muse JTC3 shares the physical log, but not the weight record layout.
+ * Require this controller's UID, vehicle, slot, reserved fields, CRC and seal.
+ * Do not adopt sensor coefficients or enable a new flash writer here. */
+static int sensor_record(unsigned slot, cal_reel_t *out)
+{
+    if (!slot || slot >= CAL_SLOTS) return 0;
+    const volatile uint32_t *p = cal_flash[slot];
+    if (p[0] != SENSOR_MAGIC || !p[1] || p[1] > 255u || p[7] != slot ||
+        p[2] != cal_store.uid[0] || p[3] != cal_store.uid[1] || p[4] != cal_store.uid[2] ||
+        !blank(p + 10, 4) || p[SEAL] != COMMITTED || p[CHECK] != checksum(p, CHECK)) return 0;
+    cal_reel_t r = {(int32_t)p[5], (int32_t)p[6], (int32_t)p[8], (int32_t)p[9]};
+    if (!valid_reel(&r) || r.len_k < 5000 || r.len_k > 30000 ||
+        r.ang_k < 500 || r.ang_k > 6000) return 0;
+    *out = r;
+    return 1;
+}
+
+int cal_sensor32_read(cal_reel_t *out)
+{
+    unsigned slot = cal_store.sensor32;
+    if (!out || cal_store.blocked) return -1;
+    if (!slot) return 0;
+    if (!sensor_record(slot, out) || cal_flash[slot][1] != 32u) return -1;
+    return 1;
+}
+
 static int load_legacy(cal_reel_t *r)
 {
     const volatile uint32_t *p = cal_flash[0];
@@ -160,6 +187,12 @@ int cal_load(cal_reel_t *reel, const cal_reel_t *weight_reel)
         if (blank(p, CAL_WORDS)) continue;
         if (slot != cal_store.next) cal_store.blocked = 1;
         cal_store.next = slot + 1;
+        if (p[MAGIC_I] == SENSOR_MAGIC) {
+            cal_reel_t saved;
+            if (!sensor_record(slot, &saved)) cal_store.blocked = 1;
+            else if (p[1] == 32u) cal_store.sensor32 = slot;
+            continue;
+        }
         uint32_t profile = p[PROFILE];
         int previous = profile == PREVIOUS_PROFILE || profile == LINEAR_PROFILE;
         if (p[MAGIC_I] != MAGIC || (profile != ERASED && profile != CAL_PROFILE && !previous)) {

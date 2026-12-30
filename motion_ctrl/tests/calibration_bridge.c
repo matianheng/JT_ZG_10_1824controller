@@ -85,6 +85,70 @@ static void check_reel(void)
     fputs("H6C-1 endpoints, reload, model isolation, long geometry and stale input: PASS\n", stderr);
 }
 
+static void sensor_slot(unsigned slot, unsigned vehicle, int32_t offset)
+{
+    uint32_t *p = cal_flash[slot];
+    p[0] = 0x4a544333u; p[1] = vehicle;
+    memcpy(p+2, cal_uid, sizeof(cal_uid));
+    p[5] = 12445; p[6] = (uint32_t)offset; p[7] = slot;
+    p[8] = 2429; p[9] = (uint32_t)-1083;
+    p[14] = 0;
+    for (int i = 0; i < 14; ++i) p[14] = cal_crc_word(p[14], p[i]);
+    p[15] = 0x43414c32u;
+}
+
+static int32_t sensor_sdo(uint8_t cmd, uint8_t sub, uint8_t expected)
+{
+    uint8_t request[8] = {cmd,0xd7,0x20,sub};
+    answered = 0;
+    sdo_handle(request);
+    assert(answered && answer[0] == expected && !memcmp(answer+1,request+1,3));
+    return (int32_t)(u16(answer+4) | (u16(answer+6) << 16));
+}
+
+static void check_sensor_readback(void)
+{
+    assert(sensor_sdo(0x43,1,0x43) == 12445);
+    assert(sensor_sdo(0x43,4,0x43) == -1083);
+    assert(sensor_sdo(0x43,5,0x43) == 0 && sensor_sdo(0x43,10,0x43) == 0);
+    assert(sensor_sdo(0x43,0,0x80) == SDO_ABORT_NOOBJ);
+    assert(sensor_sdo(0x43,255,0x80) == SDO_ABORT_NOOBJ);
+    for (int i = 1; i <= 10; i++) assert(sensor_sdo(0x23,i,0x80) == SDO_ABORT_RDONLY);
+    sensor_slot(1,32,-384);
+    sensor_slot(2,34,-350);
+    boot();
+    assert(!reel_conflict && sensor_sdo(0x43,7,0x43) == -384);
+    assert(sensor_sdo(0x43,10,0x43) == 32 && cal_store.next == 3);
+    sensor_slot(3,32,-346);
+    boot();
+    assert(reel_conflict && sensor_sdo(0x43,7,0x43) == -346);
+    assert(sensor_sdo(0x43,2,0x43) == -384);
+    pose(6,880,4830,235,210);
+    assert(!g_torque_ok && (fault[0] & 2u) && !u16(weight));
+    sdo_store(0x2022,1,34);
+    assert(sensor_sdo(0x43,1,0x80) == 0x08000022);
+    sdo_store(0x2022,1,32);
+    assert(reel_conflict && !g_len_seen);
+    cal_flash[3][6] ^= 1;
+    assert(sensor_sdo(0x43,7,0x80) == 0x06060000);
+    boot();
+    assert(cal_store.blocked && reel_conflict);
+    cal_flash[3][6] ^= 1;
+    cal_flash[3][15] = UINT32_MAX;
+    boot();
+    assert(cal_store.blocked && reel_conflict);
+    assert(!writes);
+    blank_flash();
+    sensor_slot(1,32,-384);
+    cal_uid[1] ^= 1;
+    boot();
+    assert(cal_store.blocked && reel_conflict && !writes);
+    cal_uid[1] ^= 1;
+    blank_flash();
+    boot();
+    fputs("JTC3 model/UID, signed SDO, corrupt/incomplete records, no sensor writes: PASS\n", stderr);
+}
+
 static void check_pressure_pdos(void)
 {
     for (unsigned raw = 0; raw <= 4095; ++raw) {
@@ -112,6 +176,17 @@ static void check_alarm(void)
     t.pct_x100 = torque_pct_x100(353, 352);
     torque_filter_apply(&t);
     assert(t.weight_corr_centi_t == 353 && t.pct_x100 >= 10000 && t.level == TORQUE_LVL_ALARM);
+    pose(6, 1504, 4000, 700, 200);
+    assert(g_torque_ok && g_torque.rated_valid && g_torque.weight_corr_centi_t > 520);
+    assert(u16(weight) > 0 && u16(weight+4) >= 10000 && (fault[0] & 3u) == 1u);
+    assert(calibration_inhibits(g_ms_acc) & CAL_BLOCKED);
+    pose(6, 1500, 4000, 292, 210);
+    assert(g_torque_ok && !g_torque.rated_valid && !u16(weight) && !u16(weight+4));
+    assert((fault[0] & 3u) == 2u && g_torque.level == TORQUE_LVL_ALARM);
+    pose(6, 880, -110, 235, 210);
+    assert(!g_torque_ok && (fault[0]&2u) && u16(amplitude) == 761 && u16(amplitude+2)<273);
+    pose(6, 4000, 8501, 235, 210);
+    assert(!g_torque_ok && (fault[0]&2u) && !u16(amplitude));
     pose(5, 1880, 4000, 480, 200);
     assert(g_torque_ok && g_torque.rated_valid && g_torque.pct_x100 >= 10000);
     assert((fault[0] & 1u) && (weight[4] | (weight[5] << 8)) >= 10000);
@@ -135,6 +210,7 @@ int main(void)
         else assert(answer[0] == 0x60 && answer[4] == (state == 3));
     }
     boot();
+    check_sensor_readback();
     check_reel();
     boot();
     check_pressure_pdos();

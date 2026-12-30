@@ -184,6 +184,7 @@
  */
 #include <stdint.h>
 #include "torque.h"
+#include <string.h>
 #include "calibration_store.h"
 /* Rounded mm², pi/4 scaled by 10^9. JTC12 bore/rod in mm. */
 #define AREA_MM2(d,r) ((((d)*(d)-(r)*(r))*785398163ull+500000000ull)/1000000000ull)
@@ -473,9 +474,17 @@ static void calibration_apply(void)
     g_torque_ok = 0;
 }
 
+static int reel_conflict;
+static void reset_reel_direction(void);
+
 static void reel_apply(void)
 {
     g_reel = g_vehicle == 0x20u ? kH6C1Reel : g_legacy_reel;
+    cal_reel_t archived;
+    int status = cal_sensor32_read(&archived);
+    reel_conflict = g_vehicle == 32u && (status < 0 ||
+        (status == 1 && memcmp(&archived, &g_reel, sizeof(archived))));
+    reset_reel_direction();
     g_len_seen = g_ang_seen = 0;
     g_len_cm = g_ang_cdeg = 0;
     g_len_raw = g_ang_raw = 0;
@@ -852,6 +861,11 @@ static struct {
     uint8_t section;
 } direction;
 
+static void reset_reel_direction(void)
+{
+    direction.section = 0;
+}
+
 static int32_t direction_correction(uint8_t section, int32_t angle)
 {
     if (direction.section != section) {
@@ -1018,6 +1032,7 @@ static uint32_t calibration_inhibits(uint32_t now)
 {
     if (g_nmt_state != NMT_OPER || !g_pressure_ready || !g_torque_ok ||
         direction.section != g_sec_state || !g_torque.rated_valid ||
+        (g_sec_state == 3u && g_torque.weight_corr_centi_t > 520) ||
         g_torque.pct_x100 >= TORQUE_WARN_PCT || (g_fault & ~0x80u) ||
         g_fault_b2 || g_over_hoist_main || g_over_hoist_aux ||
         !g_len_seen || !g_ang_seen ||
@@ -1048,7 +1063,7 @@ static void torque_update(uint32_t now_ms)
     int inputs_fresh = g_len_seen && g_ang_seen &&
         (uint32_t)(now_ms - g_len_last_ms) <= TORQUE_INPUT_TIMEOUT_MS &&
         (uint32_t)(now_ms - g_ang_last_ms) <= TORQUE_INPUT_TIMEOUT_MS;
-    g_torque_ok = mode_range_ok && inputs_fresh && !g_p1_sample_fault && !g_p2_sample_fault &&
+    g_torque_ok = !reel_conflict && mode_range_ok && inputs_fresh && !g_p1_sample_fault && !g_p2_sample_fault &&
         torque_eval(torque_cal, lever_jtc12, boom_jtc12, rated_table,
                     &kCorrGrid, g_p1_001mpa, g_p2_001mpa,
                     g_len_cm, g_ang_cdeg, &g_torque) == TORQUE_OK;
@@ -1061,13 +1076,8 @@ static void torque_update(uint32_t now_ms)
             g_torque.level = torque_level(g_torque.pct_x100);
         }
     }
-    /* 六节实吊拟合只覆盖空钩至含钩5.2t；超过时不发布额定/百分比。 */
-    if (g_torque_ok && is_six && g_torque.weight_corr_centi_t > 520) {
-        g_torque.rated_centi_t = 0;
-        g_torque.rated_valid = 0;
-        g_torque.pct_x100 = 0;
-        g_torque.level = TORQUE_LVL_NORMAL;
-    }
+    /* The 5.2 t fit limit inhibits calibration only. Never clear an existing
+     * rated value, utilization or alarm when crossing that weight. */
     /* 标定锁存同一次计算，避免把两条不同步的滤波曲线拿去拟合。 */
     uint32_t inhibits = calibration_inhibits(now_ms);
     if (!(inhibits & CAL_BLOCKED)) {
@@ -1089,9 +1099,11 @@ static void send_pdos(uint32_t now_ms)
 {
     uint8_t d[8];
     torque_update(now_ms);
-    /* 故障帧与本轮 0x298 使用同一份重量。 */
-    g_fault = (uint8_t)((g_fault & ~1u) | (g_torque_ok && g_torque.rated_valid &&
-                                         g_torque.pct_x100 >= TORQUE_ALARM_PCT));
+    /* 0x2D8 byte 0: bit 0 measured overload, bit 1 invalid calculation.
+     * An unavailable ratio is never a normal 0% reading. No valve changes. */
+    g_fault = (uint8_t)((g_fault & ~3u) |
+        ((!g_torque_ok || !g_torque.rated_valid) ? 2u :
+         (g_torque.pct_x100 >= TORQUE_ALARM_PCT ? 1u : 0u)));
     /* 0x198 臂长：bytes0-1 拉线原始值、bytes2-3 臂长 L1（0.01m），同原厂实车格式 */
     d[0] = (uint8_t)(g_len_raw & 0xFFu); d[1] = (uint8_t)(g_len_raw >> 8);
     d[2] = (uint8_t)(g_len_cm & 0xFF); d[3] = (uint8_t)((g_len_cm >> 8) & 0xFF);
@@ -1124,18 +1136,22 @@ static void send_pdos(uint32_t now_ms)
     if (g_torque_ok) torque_fill_2a8(d, &g_torque);
     else {
         d[0] = d[1] = d[2] = d[3] = 0;
-        if (g_vehicle == 0x20u && g_sec_state == 3u &&
+        if (!reel_conflict && g_vehicle == 0x20u &&
             g_len_seen && g_ang_seen &&
             now_ms - g_len_last_ms <= TORQUE_INPUT_TIMEOUT_MS &&
             now_ms - g_ang_last_ms <= TORQUE_INPUT_TIMEOUT_MS &&
-            g_len_cm > 2128 && g_len_cm <= 4000 &&
-            g_ang_cdeg > 0 && g_ang_cdeg <= 8000) {
-            /* 六节长臂仅提供几何估算供采集对照。没有额定和吊重输出。 */
+            g_len_cm >= 870 && ((g_sec_state == 3u && g_len_cm <= 4000) ||
+                                (g_sec_state == 5u && g_len_cm <= 3380)) &&
+            g_ang_cdeg >= -1000 && g_ang_cdeg <= 8500) {
+            /* Geometry only. Use signed height locally, never send negative
+             * dimensions to screens interpreting this PDO as unsigned. */
+            int32_t angle = g_ang_cdeg < 0 ? -g_ang_cdeg : g_ang_cdeg;
+            int32_t rise = torque_height_cm(g_len_cm, angle, 0);
             torque_out_t geometry = {
-                .amp_cm = torque_amplitude_cm(g_len_cm, g_ang_cdeg, kTorqueCal.hinge_d_cm),
-                .height_cm = torque_height_cm(g_len_cm, g_ang_cdeg, kTorqueCal.hinge_h0_cm)
+                .amp_cm = torque_amplitude_cm(g_len_cm, angle, kTorqueCal.hinge_d_cm),
+                .height_cm = kTorqueCal.hinge_h0_cm + (g_ang_cdeg < 0 ? -rise : rise)
             };
-            if (geometry.amp_cm > 0) torque_fill_2a8(d, &geometry);
+            if (geometry.amp_cm > 0 && geometry.height_cm > 0) torque_fill_2a8(d, &geometry);
         }
     }
     d[4] = 0x9Cu; d[5] = 0x63u; d[6] = 0; d[7] = 0; /* 原厂尾字节恒9C 63 00 00 */
@@ -1370,6 +1386,23 @@ static void sdo_handle(const uint8_t d[8])
     uint16_t idx = (uint16_t)(d[1] | ((uint16_t)d[2] << 8));
     uint8_t sub = d[3];
     uint8_t v[4] = {d[4], d[5], d[6], d[7]};
+    if (idx == 0x20D7u) {
+        /* 01..04 effective geometry, 05 active saved model (0 = built-in).
+         * 06..09 verified archived JTC3 geometry, 0A archived model or 0.
+         * 0x43 read response is distinct from a 0x60 write acknowledgement. */
+        if (cmd != 0x43u) { sdo_abort(idx, sub, SDO_ABORT_RDONLY); return; }
+        if (!sub || sub > 10u) { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
+        if (g_vehicle != 32u) { sdo_abort(idx, sub, 0x08000022u); return; }
+        cal_reel_t archived = {0};
+        int status = cal_sensor32_read(&archived);
+        if (status < 0) { sdo_abort(idx, sub, 0x06060000u); return; }
+        const int32_t fields[] = {g_reel.len_k, g_reel.len_c, g_reel.ang_k, g_reel.ang_c, 0,
+            archived.len_k, archived.len_c, archived.ang_k, archived.ang_c, status ? 32 : 0};
+        uint32_t result = (uint32_t)fields[sub - 1u];
+        uint8_t r[4] = {result, result >> 8, result >> 16, result >> 24};
+        sdo_reply(0x43u, idx, sub, r);
+        return;
+    }
     if (idx == 0x20D4u) {
         uint32_t value = v[0] | ((uint32_t)v[1]<<8) | ((uint32_t)v[2]<<16) | ((uint32_t)v[3]<<24);
         uint32_t result;
