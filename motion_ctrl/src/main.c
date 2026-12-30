@@ -1855,15 +1855,15 @@ int main(void)
         uint8_t qh_timeout = ((ms - g_qh6546_last_ms) > QH6546_TIMEOUT_MS) ? 1u : 0u;
         uint8_t host_timeout = ((ms - g_host_hb_last_ms) > HOST_HB_TIMEOUT_MS) ? 1u : 0u;
         if (host_timeout) g_com_ok = 0;   /* 8 秒无主机心跳：通信故障，只报警不锁阀 */
-        uint8_t cut_dn = (over_hoist || qh_timeout) ? 1u : 0u;  /* 切落幅阀与伸臂阀（文件 03）；缩臂阀不参与切断 */
-        uint8_t cut_winch_main = (g_over_hoist_main || qh_timeout) ? 1u : 0u;  /* 切主卷起阀（文件 03：主钩过卷；超时亦切，因看不见 0x192 即不知是否过卷） */
-        uint8_t cut_winch_aux = (g_over_hoist_aux || qh_timeout) ? 1u : 0u;  /* 切副卷起阀（文件 03：副钩过卷；超时亦切） */
+        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;  /* J1-7 强制: 按下旁路全部切断, 所有动作可动(用户2026-12-30定) */
+        uint8_t cut_dn = ((over_hoist || qh_timeout) && !g_force_on) ? 1u : 0u;  /* 切落幅阀与伸臂阀（文件 03）；缩臂阀不参与切断；强制旁路 */
+        uint8_t cut_winch_main = ((g_over_hoist_main || qh_timeout) && !g_force_on) ? 1u : 0u;  /* 切主卷起阀；强制旁路 */
+        uint8_t cut_winch_aux = ((g_over_hoist_aux || qh_timeout) && !g_force_on) ? 1u : 0u;  /* 切副卷起阀；强制旁路 */
 #if OVERLOAD_CUT_ENABLE
         /* 超载切断（v1 未接：无标定压力与臂长/角度，百分比算不出；恒 0 占位） */
         uint8_t overload = 0;
-        if (overload) cut_dn = 1u;
+        if (overload && !g_force_on) cut_dn = 1u;
 #endif
-        g_force_on = (di_force_raw > DI_HIGH_RAW) ? 1u : 0u;
         /* 0x2D8 按屏位定义发（旧自研位0x02在屏眼里是设备故障, 全程假故障）:
            byte0 bit0超载 bit2过卷 bit7强制; byte2压力1/2断线编码1。
            主机/0x192超时屏无对应位, 不再塞进故障帧。 */
