@@ -555,6 +555,35 @@ static int32_t five_residual(int32_t length, int32_t angle)
     return corr;
 }
 
+/* 六节空钩/自重残差修正 (2026-12-30, 未上车验证, 非保护定版):
+ * 依据: 上午六节47带载+5空钩、下午空钩报文(中位0.47t, 全伸39.91m/51.8deg
+ * 恒0.67t)及照片(8.8m/20.9deg显0.9t、40.3deg显0.4t、76deg显1.6t)。
+ * 臂自重模型臂重写死4.809t且CG封顶33.76m, 低/高角度与长臂少扣。
+ * 修正(0.01t, 负值): 基础-12 + 低角度(<35deg)至-30 + 高角度(>65deg)
+ * 至-20 + 长臂(>28m)至-15, 总量封顶-40防带载低报。
+ * 离线: 带载RMSE 0.239->0.163t, 均值+0.187->+0.042t; 空钩RMSE
+ * 0.552->0.428t(76deg极端点仍偏高, 力臂近零不靠此修正)。 */
+static int32_t six_residual(int32_t length, int32_t angle)
+{
+    int32_t corr = 12;
+    if (angle < 3500) {
+        int32_t a = angle > 0 ? angle : 0;
+        corr += 30 * (3500 - a) / 3500;
+    }
+    if (angle > 6500) {
+        int32_t over = angle - 6500;
+        if (over > 1500) over = 1500;
+        corr += 20 * over / 1500;
+    }
+    if (length > 2800) {
+        int32_t over = length - 2800;
+        if (over > 1200) over = 1200;
+        corr += 15 * over / 1200;
+    }
+    if (corr > 40) corr = 40;
+    return -corr;
+}
+
 static const torque_rated_table_t kRatedTable = {
     .len_cm = kRatedLenCm, .amp_cm = kRatedAmpCm,
     .rated_centi_t = kRatedCentiT, .n_len = 6, .n_amp = 22,
@@ -1164,6 +1193,7 @@ static void torque_update(uint32_t now_ms)
                     g_len_cm, g_ang_cdeg, &g_torque) == TORQUE_OK;
     if (g_torque_ok) {
         if (is_five) g_torque.weight_corr_centi_t += five_residual(g_len_cm, g_ang_cdeg);
+        if (is_six) g_torque.weight_corr_centi_t += six_residual(g_len_cm, g_ang_cdeg);
         g_torque.weight_corr_centi_t += direction_correction(g_sec_state, g_ang_cdeg, g_ang_last_ms);
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
