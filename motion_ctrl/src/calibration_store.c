@@ -38,34 +38,58 @@ static int flash_ready(void)
     return 0;
 }
 
+static uint32_t last_flash_status;
+uint32_t cal_flash_status(void) { return last_flash_status; }
+
+/* Sector 11 write protection: FMC_OPTCTRL (offset 0x14) NWPROT bits 16..27,
+ * bit 27 = sector 11, 0 = protected. Report it, never modify option bytes
+ * here (bootloader sectors share the same register). */
+static int sector11_writable(void)
+{
+    return (FMC(20) & (1u << 27)) != 0;
+}
+
 /* VDD 2.7..3.6 V, 32-bit parallelism. Never carry an erase bit into CTRL.
- * Bypass and invalidate the FMC data cache so readback observes the array. */
+ * APM32F407 errata: with prefetch/I-cache/D-cache enabled, an interrupt
+ * during flash program can run abnormally -- mask interrupts and disable
+ * prefetch + both caches (with reset) for each word, restore afterwards.
+ * Each word is one atomic unlock/program/lock sequence. */
 static int program_word(volatile uint32_t *address, uint32_t value)
 {
     if (!flash_ready() || *address != ERASED) return 0;
     if (value == ERASED) return 1;
+    if (!sector11_writable()) { last_flash_status = 1u << 4; return 0; }
+    uint32_t primask = 0; (void)primask;
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+#endif
     if (FMC(16) & FMC_LOCK) {
         FMC(4) = 0x45670123u;
         FMC(4) = 0xCDEF89ABu;
     }
-    if (FMC(16) & FMC_LOCK) return 0;
-    uint32_t wait = FMC(0);
-    if (wait & (1u << 10)) {
-        FMC(0) = wait & ~(1u << 10);
-        FMC(0) |= 1u << 12;
-        FMC(0) &= ~(1u << 12);
-    }
-    FMC(12) = FMC_ERRORS | 1u;
-    FMC(16) = (2u << 8) | 1u;
-    *address = value;
+    int ok = 0;
+    uint32_t acr = FMC(0);
+    if (!(FMC(16) & FMC_LOCK)) {
+        /* PRFTEN(8) ICEN(9) DCEN(10) off, then ICRST(11)/DCRST(12) pulse. */
+        FMC(0) = acr & ~((1u << 8) | (1u << 9) | (1u << 10));
+        FMC(0) |= (1u << 11) | (1u << 12);
+        FMC(0) &= ~((1u << 11) | (1u << 12));
+        FMC(12) = FMC_ERRORS | 1u;
+        FMC(16) = (2u << 8) | 1u;
+        *address = value;
 #if defined(__arm__) || defined(__thumb__)
-    __asm volatile ("dsb" ::: "memory");
+        __asm volatile ("dsb" ::: "memory");
 #endif
-    int ready = flash_ready();
-    uint32_t status = FMC(12);
-    if (ready) FMC(16) = FMC_LOCK;
-    int ok = ready && (status & (FMC_ERRORS | 1u)) == 1u && *address == value;
-    if (wait & (1u << 10)) FMC(0) = wait;
+        int ready = flash_ready();
+        uint32_t status = FMC(12);
+        last_flash_status = status;
+        if (ready) FMC(16) = FMC_LOCK;
+        ok = ready && (status & (FMC_ERRORS | 1u)) == 1u && *address == value;
+        FMC(0) = acr;
+    }
+#if defined(__arm__) || defined(__thumb__)
+    if (!primask) __asm volatile ("cpsie i" ::: "memory");
+#endif
     return ok;
 }
 #endif

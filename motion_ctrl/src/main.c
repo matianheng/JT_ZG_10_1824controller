@@ -185,6 +185,7 @@
 #include <stdint.h>
 #include "torque.h"
 #include "calibration_store.h"
+uint32_t cal_flash_status(void); /* FMC status of last failed program_word */
 /* Rounded mm², pi/4 scaled by 10^9. JTC12 bore/rod in mm. */
 #define AREA_MM2(d,r) ((((d)*(d)-(r)*(r))*785398163ull+500000000ull)/1000000000ull)
 #define JTC_BORE 210u
@@ -1498,9 +1499,12 @@ static void sdo_handle(const uint8_t d[8])
         else if (sub == 5u) {
             int saved = cal_sensor_save(&pending, g_vehicle);
             if (saved != 1) {
-                /* 0=系数无效 06090030; -1=Flash容量/UID 06060001; -2=写入校验 06060000 */
+                /* 0=系数无效 06090030; -1=Flash容量/UID 06060001;
+                 * -2=写入校验 060600xx, xx=FMC status (bit4=扇区11写保护
+                 * WRPERR, bit5=PGAERR, bit6=PGPERR, bit7=PGSERR, bit1=OPERR) */
                 sdo_abort(idx, sub, saved == 0 ? 0x06090030u :
-                          saved == -1 ? 0x06060001u : 0x06060000u); return;
+                          saved == -1 ? 0x06060001u :
+                          0x06060000u | (cal_flash_status() & 0xffu)); return;
             }
             g_reel = pending;
         } else { sdo_abort(idx, sub, SDO_ABORT_NOOBJ); return; }
