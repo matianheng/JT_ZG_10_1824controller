@@ -1230,6 +1230,37 @@ static uint32_t calibration_inhibits(uint32_t now)
            (direction.value != direction.target ? CAL_DIRECTION : 0u);
 }
 
+/* 工况额定约束 (2026-12-31 用户要求加上): 此前 g_duty 只存不用,
+ * 屏上切大小钩/倍率/支腿后额定/载荷率不变 (实车基本臂恒显12.0t)。
+ * 编码与安卓 MainActivity 一致: g_duty 低字节=SDO byte4
+ * (bit0-2 钩: 0大钩/1小钩/2副臂, bit3-7 倍率), 次字节=byte5
+ * (bit0-1 支腿: 0全伸/1半伸/2未伸)。
+ * 规则 (2026-12-10 用户确认的保守封顶): 额定=min(性能表,
+ * 倍率x单绳2.85t); 小钩/副臂再封顶2.85t (屏切小钩/副臂时倍率
+ * 本就置1, 此处不依赖屏)。单绳2.85t写死, 标定页手填不下发。
+ * 支腿: 现有性能表只有全伸表, 半伸/未伸无厂家表, 不编造降额
+ * 系数, 额定置无效 (显0+超载故障位报警+标定锁存), 拿到半伸
+ * 性能表后再接表。未知钩值/倍率0同样置无效, 不装正常。
+ * 只约束额定/百分比/等级/报警, 重量计算不变; 超载切断仍未启用。 */
+#define SINGLE_ROPE_CENTI_T 285 /* 单绳额定2.85t, 0.01t */
+static void duty_rated_apply(torque_out_t *out)
+{
+    uint32_t hook = g_duty & 0x07u;
+    uint32_t mag = (g_duty >> 3) & 0x1Fu;
+    uint32_t leg = (g_duty >> 8) & 0x03u;
+    if (leg != 0u || hook > 2u || mag == 0u) {
+        out->rated_centi_t = 0;
+        out->rated_valid = 0;
+        out->pct_x100 = 0;
+        out->level = TORQUE_LVL_ALARM;
+        return;
+    }
+    if (!out->rated_valid) return;
+    int32_t cap = (int32_t)mag * SINGLE_ROPE_CENTI_T;
+    if (hook != 0u && cap > SINGLE_ROPE_CENTI_T) cap = SINGLE_ROPE_CENTI_T;
+    if (out->rated_centi_t > cap) out->rated_centi_t = cap;
+}
+
 static void torque_update(uint32_t now_ms)
 {
     /* 五节、六节分别使用独立重量标定；切换态不输出力矩。切断继续关闭。 */
@@ -1283,6 +1314,7 @@ static void torque_update(uint32_t now_ms)
         if (is_five) g_torque.weight_corr_centi_t += five_residual(g_len_cm, g_ang_cdeg);
         if (is_six) g_torque.weight_corr_centi_t += six_residual(g_len_cm, g_ang_cdeg);
         g_torque.weight_corr_centi_t += direction_correction(g_sec_state, g_ang_cdeg, g_ang_last_ms);
+        duty_rated_apply(&g_torque); /* 大小钩/倍率封顶、半伸支腿额定无效, 再算百分比 */
         if (g_torque.rated_valid) {
             g_torque.pct_x100 = torque_pct_x100(g_torque.weight_corr_centi_t,
                                                 g_torque.rated_centi_t);
