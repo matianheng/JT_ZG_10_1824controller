@@ -1269,7 +1269,7 @@ static void send_pdos(uint32_t now_ms)
     d[4] = 0; d[5] = 0; d[6] = 0x7Fu; d[7] = 0xF7u; /* 原厂尾字节恒7F F7 */
     (void)can_send(ID_PDO_ANG, d);
     /* 0x1B8 小端：P1 等效 AD、P1 MPa×100、P2 等效 AD、P2 MPa×100。
-     * 本机 ADC 当次值及窗口均值见 0x7A4。 */
+     * 本机 ADC 当次值及窗口均值见 1C8/2B8 前四字节诊断（兼 0x7A4）。 */
     d[0] = (uint8_t)(g_p1_factory_ad & 0xFFu); d[1] = (uint8_t)(g_p1_factory_ad >> 8);
     d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
     d[4] = (uint8_t)(g_p2_factory_ad & 0xFFu); d[5] = (uint8_t)(g_p2_factory_ad >> 8);
@@ -1308,13 +1308,30 @@ static void send_pdos(uint32_t now_ms)
         uint8_t e[8] = {1u, 0, 0, 0, 0, 0, 0, 0};
         for (uint32_t i = 0; i < sizeof(kFactoryIds) / sizeof(kFactoryIds[0]); i++)
             (void)can_send(kFactoryIds[i], e);
-        e[0] = 0;
+        /* 诊断塞现成帧空字节（2026-12-31 实车证实 CAN2 网关按 ID 白名单
+         * 过滤，0x7A4 到不了屏）：adc_trace 8 字节拆两半，1C8 前四字节
+         * （原恒 0）放 tag/序号标志/当次对前两字节，2B8 前四字节（原全 0）
+         * 放当次对末字节/均值对三字节；其余字节保持原样。序号未推进
+         * （采样停）时 tag 清零，屏端按过期处理，不拿旧样本装新鲜。
+         * 0x7A4 仍照发，台架直连 CAN 可用。 */
+        {
+            static uint8_t last_seq = 0xFFu;
+            uint8_t seq = (uint8_t)(adc_trace[1] & 31u);
+            int fresh = adc_trace[0] != 0 && seq != last_seq;
+            last_seq = seq;
+            e[0] = fresh ? adc_trace[0] : 0;
+            e[1] = adc_trace[1]; e[2] = adc_trace[2]; e[3] = adc_trace[3];
+        }
         e[4] = (uint8_t)(g_p2_factory_ad & 0xFFu); e[5] = (uint8_t)(g_p2_factory_ad >> 8);
         e[6] = (uint8_t)(g_p2_001mpa & 0xFFu); e[7] = (uint8_t)(g_p2_001mpa >> 8);
-        (void)can_send(0x1C8u, e); /* 1C8/1D8 后四字节同 1B8 的 P2 */
+        (void)can_send(0x1C8u, e); /* 1C8 后四字节同 1B8 的 P2，前四字节诊断 */
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
         (void)can_send(0x1D8u, e);
+        e[0] = adc_trace[4]; e[1] = adc_trace[5];
+        e[2] = adc_trace[6]; e[3] = adc_trace[7];
         e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
-        (void)can_send(0x2B8u, e);
+        (void)can_send(0x2B8u, e); /* 2B8 前四字节诊断后半 */
+        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
         (void)can_send(0x2C8u, e);
     }
 }
