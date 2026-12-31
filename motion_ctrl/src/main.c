@@ -1080,6 +1080,32 @@ static uint16_t pressure_mean(pressure_window_t *w, uint16_t raw, int reset)
     return (uint16_t)(w->sum / w->count);
 }
 
+/* Passive ADC trace, standard 0x7A4 (ported from Codex f25f955).
+ * Each pair is two little-endian 12-bit fields. A sample is di_checked's
+ * two-conversion mean, not factory AD. Flags are diagnostic only.
+ * A busy mailbox may skip samples. */
+static uint8_t adc_trace[8], trace_pending;
+static void trace_pair(uint8_t *p, uint16_t a, uint16_t b)
+{
+    p[0] = (uint8_t)a;
+    p[1] = (uint8_t)((a >> 8) | (b << 4));
+    p[2] = (uint8_t)(b >> 4);
+}
+
+static void trace_sample(uint16_t a, uint16_t b, int ok1, int ok2)
+{
+    static uint8_t seq, clean;
+    if (!ok1 || !ok2 || g_p1_sample_fault || g_p2_sample_fault) clean = 0;
+    else if (clean < PRESSURE_WINDOW) ++clean;
+    adc_trace[0] = g_sec_state == 5 ? 0xd5 : g_sec_state == 3 ? 0xd6 : 0xd0;
+    adc_trace[1] = (seq++ & 31u) | ((!ok1 || g_p1_sample_fault) ? 32u : 0u)
+        | ((!ok2 || g_p2_sample_fault) ? 64u : 0u)
+        | ((g_pressure_ready && clean == PRESSURE_WINDOW) ? 128u : 0u);
+    trace_pair(adc_trace + 2, a, b);
+    trace_pair(adc_trace + 5, g_p1_raw, g_p2_raw);
+    trace_pending = 1;
+}
+
 static void pressure_update(uint16_t r1, uint16_t r2)
 {
     static pressure_window_t p1, p2;
@@ -1243,7 +1269,7 @@ static void send_pdos(uint32_t now_ms)
     d[4] = 0; d[5] = 0; d[6] = 0x7Fu; d[7] = 0xF7u; /* 原厂尾字节恒7F F7 */
     (void)can_send(ID_PDO_ANG, d);
     /* 0x1B8 小端：P1 等效 AD、P1 MPa×100、P2 等效 AD、P2 MPa×100。
-     * 本机 ADC 原始采样另见 0x7A2 矩阵。 */
+     * 本机 ADC 当次值及窗口均值见 0x7A4。 */
     d[0] = (uint8_t)(g_p1_factory_ad & 0xFFu); d[1] = (uint8_t)(g_p1_factory_ad >> 8);
     d[2] = (uint8_t)(g_p1_001mpa & 0xFFu); d[3] = (uint8_t)(g_p1_001mpa >> 8);
     d[4] = (uint8_t)(g_p2_factory_ad & 0xFFu); d[5] = (uint8_t)(g_p2_factory_ad >> 8);
@@ -1812,13 +1838,15 @@ int main(void)
             di_mode_raw = di_read(DI_MODE_SLOT, DI_MODE_CH);
             di_force_raw = di_read(DI_FORCE_SLOT, DI_FORCE_CH);
             di_ovld_raw = di_read(DI_OVLD_SLOT, DI_OVLD_CH);
-            uint16_t r1 = di_read(P1_SLOT, P1_CH);
-            uint16_t r2 = di_read(P2_SLOT, P2_CH);
+            int ok1 = 1, ok2 = 1;
+            uint16_t r1 = di_checked(P1_SLOT, P1_CH, &ok1);
+            uint16_t r2 = di_checked(P2_SLOT, P2_CH, &ok2);
             int valid = 1;
             uint16_t ext = di_checked(DI_PSH_EXT_SLOT, DI_PSH_EXT_CH, &valid);
             uint16_t ret = di_checked(DI_PSH_RET_SLOT, DI_PSH_RET_CH, &valid);
             g_sec_state = section_sample(ext, ret, valid, ms);
             pressure_update(r1, r2);
+            trace_sample(r1, r2, ok1, ok2);
         }
         if (ms - last_sweep >= 1000u) {   /* 每秒全矩阵扫一轮（HUNT 定位用），扫完即发该槽组帧 */
             last_sweep = ms;
@@ -1964,6 +1992,12 @@ int main(void)
         }
 
         if ((REG32(0x40006418u) & (1u << 2)) != 0) can_init_250k();  /* Bus-Off 自恢复 */
+        /* Yield to normal traffic. Never queue an old sample after NMT stop. */
+        if (g_nmt_state != NMT_OPER || ms - last_di >= 50u) trace_pending = 0;
+        if (trace_pending && (CAN_TSR & (1u << 26))) {
+            (void)can_send(0x7a4u, adc_trace);
+            trace_pending = 0;
+        }
         delay_ms(5);  /* DWT 计时，轮内工作时间不再丢失 */
     }
     return 0;
