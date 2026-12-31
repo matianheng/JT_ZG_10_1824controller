@@ -16,7 +16,7 @@ static uint32_t active(cal_context_t c)
 static void test_persistence(void)
 {
     blank_flash();
-    assert(!cal_load(&reel, NULL) && !cal_store.blocked);
+    assert(!cal_load(&reel) && !cal_store.blocked);
     assert(cal_reload(&reel, 1) && !cal_reload(&reel, 0));
     assert(cal_save_legacy(&reel));
     assert(cal_append(5, five.duty, old5));
@@ -24,7 +24,7 @@ static void test_persistence(void)
     int before = writes;
     assert(cal_append(6, six.duty, old6) && writes == before);
     assert(cal_save_legacy(&reel) && writes == before);
-    assert(cal_load(&reel, NULL) && active(five) == old5 && active(six) == old6);
+    assert(cal_load(&reel) && active(five) == old5 && active(six) == old6);
     cal_context_t different = five;
     different.duty = 0x20;
     assert(active(different) == cal_pack(CAL_DEFAULT_5_K, CAL_DEFAULT_5_C));
@@ -47,19 +47,19 @@ static void test_persistence(void)
         for (int interrupted = 0; interrupted < n; ++interrupted) {
             blank_flash();
             memcpy(cal_flash, good, sizeof(good));
-            assert(cal_load(&reel, NULL));
+            assert(cal_load(&reel));
             if (corrupt) corrupt_at = interrupted;
             else fail_at = interrupted;
             assert(!cal_append(5, 24, new5));
             assert(!memcmp(cal_flash, good, sizeof(good)));
             assert(active(five) == old5 && active(six) == old6);
             fail_at = corrupt_at = -1;
-            (void)cal_load(&reel, NULL);
+            (void)cal_load(&reel);
             assert(active(five) == old5 && active(six) == old6);
             if (!corrupt) {
                 assert(!cal_store.blocked);
                 assert(cal_append(5, 24, new5));
-                assert(cal_load(&reel, NULL) && active(five) == new5 && active(six) == old6);
+                assert(cal_load(&reel) && active(five) == new5 && active(six) == old6);
             }
         }
     }
@@ -69,7 +69,7 @@ static void test_persistence(void)
 static void test_previous_profile(void)
 {
     blank_flash();
-    (void)cal_load(&reel, NULL);
+    (void)cal_load(&reel);
     assert(cal_append(5, 24, old5));
     uint32_t *slot = cal_flash[1];
     slot[1] = 0x4a540201u;
@@ -77,43 +77,14 @@ static void test_previous_profile(void)
     for (int i = 0; i < 14; ++i) slot[14] = cal_crc_word(slot[14], slot[i]);
     uint32_t previous[CAL_WORDS];
     memcpy(previous, slot, sizeof(previous));
-    assert(!cal_load(&reel, NULL) && !cal_store.blocked && cal_store.next == 2);
+    assert(!cal_load(&reel) && !cal_store.blocked && cal_store.next == 2);
     assert(active(five) == cal_pack(895,-42) && active(six) == cal_pack(895,-42));
     assert(cal_append(6, 24, old6));
-    assert(cal_load(&reel, NULL) && active(six) == old6 && active(five) == cal_pack(895,-42));
+    assert(cal_load(&reel) && active(six) == old6 && active(five) == cal_pack(895,-42));
     assert(memcmp(slot, previous, sizeof(previous)) == 0);
     slot[14] ^= 1;
-    assert(!cal_load(&reel, NULL) && cal_store.blocked);
+    assert(!cal_load(&reel) && cal_store.blocked);
     puts("previous profile retained but never applied, bad CRC blocks writes: PASS");
-}
-
-static void test_geometry_revision(void)
-{
-    const cal_reel_t updated = {12445, -384, 2429, -1083};
-    blank_flash();
-    (void)cal_load(&reel, NULL);
-    assert(cal_save_legacy(&reel));
-    assert(cal_append(5, 24, old5) && cal_append(6, 24, old6));
-    uint32_t old_id = cal_store.reel_id;
-    uint32_t saved[3][CAL_WORDS];
-    memcpy(saved, cal_flash, sizeof(saved));
-    int before = writes;
-
-    assert(cal_load(&reel, &updated) && !cal_store.blocked);
-    assert(cal_store.reel_id != old_id && cal_store.next == 3);
-    uint32_t new_id = cal_store.reel_id;
-    assert(!cal_store.revision[0] && !cal_store.revision[1]);
-    assert(active(five) == cal_pack(895, -42) && active(six) == cal_pack(895, -42));
-    assert(cal_reload(&reel, 1) && reel.len_k == 12371 && reel.len_c == -355);
-    assert(writes == before);
-    assert(cal_append(5, 24, new5));
-    assert(cal_load(&reel, &updated) && cal_store.reel_id == new_id);
-    assert(active(five) == new5 && active(six) == cal_pack(895, -42));
-    assert(!memcmp(saved, cal_flash, sizeof(saved)));
-
-    cal_flash[1][8] ^= 1; /* archived records still require valid integrity checks */
-    assert(!cal_load(&reel, &updated) && cal_store.blocked);
-    puts("geometry revision: old points archived, updated pair restored, CRC still checked: PASS");
 }
 
 static void test_storage_faults(void)
@@ -121,36 +92,36 @@ static void test_storage_faults(void)
     uint32_t p;
     blank_flash();
     cal_flash_kb = 512;
-    assert(!cal_load(&reel, NULL) && !cal_append(5, 24, old5));
+    assert(!cal_load(&reel) && !cal_append(5, 24, old5));
     cal_flash_kb = 1024;
     cal_flash[156][7] = 0xabcdef;
-    assert(!cal_load(&reel, NULL) && !cal_append(5, 24, old5) && writes == 0);
+    assert(!cal_load(&reel) && !cal_append(5, 24, old5) && writes == 0);
     blank_flash();
-    assert(!cal_load(&reel, NULL));
+    assert(!cal_load(&reel));
     assert(cal_save_legacy(&reel));
     cal_flash[0][4] = 934; cal_flash[0][5] = (uint32_t)-21;
     cal_flash[0][10] += 934u - 21u;
-    assert(cal_load(&reel, NULL) && active(five) != cal_pack(934,-21) && active(six) != cal_pack(934,-21));
+    assert(cal_load(&reel) && active(five) != cal_pack(934,-21) && active(six) != cal_pack(934,-21));
     cal_flash[0][10] += UINT32_MAX - cal_flash[0][6];
     cal_flash[0][6] = UINT32_MAX;
-    assert(!cal_load(&reel, NULL) && cal_store.blocked && reel.len_k == 12371);
+    assert(!cal_load(&reel) && cal_store.blocked && reel.len_k == 12371);
     blank_flash();
-    (void)cal_load(&reel, NULL);
+    (void)cal_load(&reel);
     assert(cal_append(6,24,old6));
     cal_uid[0]++;
-    assert(!cal_load(&reel, NULL) && cal_store.blocked && active(six) != old6);
+    assert(!cal_load(&reel) && cal_store.blocked && active(six) != old6);
     cal_uid[0]--;
-    assert(cal_load(&reel, NULL));
+    assert(cal_load(&reel));
     cal_flash[1][8] ^= 1;
     assert(!cal_read_pair(6, &p));
     assert(!cal_reload(&reel, 1) && active(six) == old6);
-    assert(!cal_load(&reel, NULL) && cal_store.blocked);
+    assert(!cal_load(&reel) && cal_store.blocked);
     blank_flash();
-    (void)cal_load(&reel, NULL);
+    (void)cal_load(&reel);
     for (unsigned i = 1; i < CAL_SLOTS; ++i)
         assert(cal_append(5, 24, (i % 2) ? old5 : new5));
     int n = writes;
-    assert(cal_load(&reel, NULL) && active(five) == old5 && cal_store.next == CAL_SLOTS);
+    assert(cal_load(&reel) && active(five) == old5 && cal_store.next == CAL_SLOTS);
     assert(!cal_append(6, 24, old6) && writes == n);
     assert(cal_append(5, 24, old5) && writes == n);
     puts("legacy, wrong chip, foreign sector, bad CRC, full 2047 slots: PASS");
@@ -186,7 +157,7 @@ static void settle(void)
 static void test_reference(void)
 {
     blank_flash();
-    (void)cal_load(&reel, NULL);
+    (void)cal_load(&reel);
     stamp = UINT32_MAX - 400;
     for (unsigned hold = 0; hold <= (CAL_FORCE | CAL_DIRECTION); ++hold) {
         cal_reset();
@@ -234,7 +205,7 @@ static void test_reference(void)
 static void test_session(void)
 {
     blank_flash();
-    (void)cal_load(&reel, NULL);
+    (void)cal_load(&reel);
     stamp = UINT32_MAX - 450;
     assert(req(six, 0x23, 0, tag));
     assert(req(five, 0x2b, 0, tag));
@@ -300,7 +271,6 @@ int main(void)
     new5 = cal_pack(888,-30);
     test_persistence();
     test_previous_profile();
-    test_geometry_revision();
     test_storage_faults();
     test_session();
     test_reference();
