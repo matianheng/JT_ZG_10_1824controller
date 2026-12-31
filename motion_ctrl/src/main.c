@@ -443,6 +443,12 @@ static int g_torque_ok = 0;
 static int32_t g_diag_b_weight_centi_t = 0;
 static uint16_t g_diag_b_p2_001mpa = 0;
 static int g_diag_b_ok = 0;
+/* D力臂诊断并行 (2026-12-31): 与B候选同输入同K/C, 仅力臂计入油缸上
+ * 铰点垂臂偏移D=0.385m(结构表值, 实物未核)。0x2C8与B候选交替发送
+ * (标志0xD1/B1), 同屏同报文隔离D效应。诊断专用, 不进0x298/额定/
+ * 百分比/报警/故障位/标定/切断, 不是保护定版。 */
+static int32_t g_diag_d_weight_centi_t = 0;
+static int g_diag_d_ok = 0;
 /* Muse 3a48e3a: 1 means 1 per mille. Zero is the legacy full-scale fallback.
  * The commissioning channel writes only K/C, never the grid multiplier. */
 static torque_cal_t kTorqueCal = {
@@ -634,6 +640,28 @@ static int32_t cylinder_lever(int32_t ang_cdeg, int32_t ab, int32_t cx, int32_t 
 static int32_t lever_jtc12(int32_t ang_cdeg)
 {
     return cylinder_lever(ang_cdeg, 490, 180, -80);
+}
+
+/* D力臂(诊断专用): B点沿臂490cm、垂臂向下偏移D=385mm, 即
+ * B = 490*(cos,sin) + 38.5*(sin,-cos) cm; C相对A前180cm、下80cm。
+ * 坐标mm定点。离线核对力臂15/30/45/60/75deg =
+ * 1577/1872/1969/1923/1776mm, 与原厂反推一致; 相对现行力臂
+ * -6.8%/-2.5%/+0.1%/+1.9%/+3.5%。D为结构表值, 实物未核,
+ * 只进诊断并行通道, 现行lever_jtc12一字不动。 */
+static int32_t lever_jtc12_d(int32_t ang_cdeg)
+{
+    /* 385作cm代入几何函数, 返回数值即385mm的sin/cos分量(mm) */
+    int32_t bx = torque_amplitude_cm(490, ang_cdeg, 0) * 10
+               + torque_height_cm(385, ang_cdeg, 0);
+    int32_t by = torque_height_cm(490, ang_cdeg, 0) * 10
+               - torque_amplitude_cm(385, ang_cdeg, 0);
+    int32_t dx = bx - 1800, dy = by + 800; /* C=(1800,-800)mm */
+    int64_t bc2 = (int64_t)dx * dx + (int64_t)dy * dy;
+    int32_t bc = 0; while ((int64_t)(bc + 1) * (bc + 1) <= bc2) bc++;
+    if (bc <= 0) return 0;
+    int64_t cross = (int64_t)bx * (-800) - (int64_t)by * 1800;
+    if (cross < 0) cross = -cross;
+    return (int32_t)(cross / bc); /* mm */
 }
 
 /* 臂自重力矩 M_boom=臂重×CG_X·cosθ（0.01t·m）；臂重暂用基本臂
@@ -1229,6 +1257,7 @@ static void torque_update(uint32_t now_ms)
     /* B候选并行计算: 独立torque_out, 结果只写诊断全局, 不碰g_torque。 */
     g_diag_b_ok = 0;
     g_diag_b_p2_001mpa = 0;
+    g_diag_d_ok = 0;
     if (mode_range_ok && inputs_fresh && !g_p1_sample_fault && !g_p2_sample_fault) {
         int32_t p2_delta = (int32_t)g_p2_raw - 189;
         int32_t p2_cand = p2_delta <= 0 ? 0 : (p2_delta * 486 + 50) / 100; /* 0.01MPa, 四舍五入 */
@@ -1240,6 +1269,14 @@ static void torque_update(uint32_t now_ms)
             g_diag_b_weight_centi_t = diag_b.weight_corr_centi_t;
             g_diag_b_p2_001mpa = (uint16_t)p2_cand;
             g_diag_b_ok = 1;
+        }
+        /* D力臂诊断: 与B同输入, 仅换lever_jtc12_d, 隔离D效应。 */
+        torque_out_t diag_d;
+        if (torque_eval(torque_cal, lever_jtc12_d, boom_jtc12, rated_table,
+                        &kCorrGrid, g_p1_001mpa, (uint16_t)p2_cand,
+                        g_len_cm, g_ang_cdeg, &diag_d) == TORQUE_OK) {
+            g_diag_d_weight_centi_t = diag_d.weight_corr_centi_t;
+            g_diag_d_ok = 1;
         }
     }
     if (g_torque_ok) {
@@ -1354,19 +1391,25 @@ static void send_pdos(uint32_t now_ms)
         e[2] = adc_trace[6]; e[3] = adc_trace[7];
         e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
         (void)can_send(0x2B8u, e); /* 2B8 前四字节诊断后半 */
-        /* B候选诊断塞0x2C8(原全0, 网关可透传): 字节0-1 B重量int16
-         * (0.01t, 钳+-300t), 2-3 P2候选压力uint16(0.01MPa),
-         * 4=0xB1有效标志, 5=臂节5/6, 6-7现行显示重量int16(对照)。
-         * 诊断专用, 不进保护; 接原厂屏时该帧原义可能显示怪值。 */
+        /* B/D诊断塞0x2C8(原全0, 网关可透传)交替发送: 字节0-1诊断重量
+         * int16(0.01t, 钳+-300t), 2-3 P2候选压力uint16(0.01MPa),
+         * 4=0xB1(B候选,现行力臂)/0xD1(B+D力臂)有效标志, 5=臂节5/6,
+         * 6-7现行显示重量int16(对照)。两路各约200ms一帧, 屏端500ms
+         * 过期。诊断专用, 不进保护; 接原厂屏时该帧原义可能显示怪值。 */
         {
-            int32_t bw = g_diag_b_weight_centi_t;
+            static uint8_t diag_turn_d = 0;
+            diag_turn_d = !diag_turn_d;
+            int32_t bw = diag_turn_d ? g_diag_d_weight_centi_t
+                                     : g_diag_b_weight_centi_t;
+            int diag_ok = diag_turn_d ? g_diag_d_ok : g_diag_b_ok;
             int32_t aw = g_torque_ok ? g_torque.weight_corr_centi_t : 0;
             if (bw > 30000) bw = 30000; if (bw < -30000) bw = -30000;
             if (aw > 30000) aw = 30000; if (aw < -30000) aw = -30000;
             e[0] = (uint8_t)(bw & 0xFF); e[1] = (uint8_t)((bw >> 8) & 0xFF);
             e[2] = (uint8_t)(g_diag_b_p2_001mpa & 0xFFu);
             e[3] = (uint8_t)(g_diag_b_p2_001mpa >> 8);
-            e[4] = g_diag_b_ok ? 0xB1u : 0u;
+            e[4] = diag_turn_d ? (diag_ok ? 0xD1u : 0xD0u)
+                               : (diag_ok ? 0xB1u : 0xB0u);
             e[5] = g_sec_state == 0x03u ? 6u : g_sec_state == 0x05u ? 5u : 0u;
             e[6] = (uint8_t)(aw & 0xFF); e[7] = (uint8_t)((aw >> 8) & 0xFF);
         }
