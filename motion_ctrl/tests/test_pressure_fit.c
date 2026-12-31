@@ -317,8 +317,32 @@ static void test_trial_cg(void)
     puts("whole-boom CG: 17 knots, domains, interpolation, arm isolation and monotonicity: PASS");
 }
 
+static void test_trace(void)
+{
+    g_sec_state = 3;
+    for (int i = 0; i < 16; ++i) {
+        pressure_update(280, 205);
+        trace_sample(280, 205, 1, 1);
+        assert(adc_trace[1] == (i == 15 ? 143 : i));
+    }
+    const uint8_t expected[8] = {0xd6,143,24,209,12,24,209,12};
+    for (int i = 0; i < 8; ++i) assert(adc_trace[i] == expected[i]);
+    trace_sample(280, 205, 1, 0);
+    assert(adc_trace[1] == 80);
+    for (int i = 1; i <= 16; ++i) {
+        trace_sample(280, 205, 1, 1);
+        assert(adc_trace[1] == (i == 16 ? 128 : 16+i));
+    }
+    g_sec_state = 5;
+    pressure_update(4095, 0);
+    trace_sample(4095, 0, 1, 1);
+    assert(adc_trace[0] == 0xd5 && adc_trace[1] == 97);
+    assert(adc_trace[2] == 255 && adc_trace[3] == 15 && !adc_trace[4]);
+}
+
 int main(void)
 {
+    test_trace();
     test_trial_cg();
     test_pressure();
     test_muse_baseline();
