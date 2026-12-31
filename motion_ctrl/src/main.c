@@ -436,6 +436,13 @@ static uint8_t g_len_seen = 0, g_ang_seen = 0;
 #define TORQUE_INPUT_TIMEOUT_MS 1000u /* 输入超时后停止发布计算结果，周期需实车确认 */
 static torque_out_t g_torque;
 static int g_torque_ok = 0;
+/* B候选诊断并行 (2026-12-31): P2候选=0.0486*(P2原始均值-189)MPa,
+ * 保留现行K/C(默认895/-42), 不加方向补偿/五六节残差/显示滤波。
+ * 只经0x2C8空字节给屏诊断显示并随ASC留存, 不进0x298/额定/百分比/
+ * 报警/故障位/标定/切断。系数未经压力标准验证, 不是保护定版。 */
+static int32_t g_diag_b_weight_centi_t = 0;
+static uint16_t g_diag_b_p2_001mpa = 0;
+static int g_diag_b_ok = 0;
 /* Muse 3a48e3a: 1 means 1 per mille. Zero is the legacy full-scale fallback.
  * The commissioning channel writes only K/C, never the grid multiplier. */
 static torque_cal_t kTorqueCal = {
@@ -1219,6 +1226,22 @@ static void torque_update(uint32_t now_ms)
         torque_eval(torque_cal, lever_jtc12, boom_jtc12, rated_table,
                     &kCorrGrid, g_p1_001mpa, g_p2_001mpa,
                     g_len_cm, g_ang_cdeg, &g_torque) == TORQUE_OK;
+    /* B候选并行计算: 独立torque_out, 结果只写诊断全局, 不碰g_torque。 */
+    g_diag_b_ok = 0;
+    g_diag_b_p2_001mpa = 0;
+    if (mode_range_ok && inputs_fresh && !g_p1_sample_fault && !g_p2_sample_fault) {
+        int32_t p2_delta = (int32_t)g_p2_raw - 189;
+        int32_t p2_cand = p2_delta <= 0 ? 0 : (p2_delta * 486 + 50) / 100; /* 0.01MPa, 四舍五入 */
+        if (p2_cand > 4000) p2_cand = 4000;
+        torque_out_t diag_b;
+        if (torque_eval(torque_cal, lever_jtc12, boom_jtc12, rated_table,
+                        &kCorrGrid, g_p1_001mpa, (uint16_t)p2_cand,
+                        g_len_cm, g_ang_cdeg, &diag_b) == TORQUE_OK) {
+            g_diag_b_weight_centi_t = diag_b.weight_corr_centi_t;
+            g_diag_b_p2_001mpa = (uint16_t)p2_cand;
+            g_diag_b_ok = 1;
+        }
+    }
     if (g_torque_ok) {
         if (is_five) g_torque.weight_corr_centi_t += five_residual(g_len_cm, g_ang_cdeg);
         if (is_six) g_torque.weight_corr_centi_t += six_residual(g_len_cm, g_ang_cdeg);
@@ -1331,7 +1354,22 @@ static void send_pdos(uint32_t now_ms)
         e[2] = adc_trace[6]; e[3] = adc_trace[7];
         e[4] = 0; e[5] = 0; e[6] = 0; e[7] = 0;
         (void)can_send(0x2B8u, e); /* 2B8 前四字节诊断后半 */
-        e[0] = 0; e[1] = 0; e[2] = 0; e[3] = 0;
+        /* B候选诊断塞0x2C8(原全0, 网关可透传): 字节0-1 B重量int16
+         * (0.01t, 钳+-300t), 2-3 P2候选压力uint16(0.01MPa),
+         * 4=0xB1有效标志, 5=臂节5/6, 6-7现行显示重量int16(对照)。
+         * 诊断专用, 不进保护; 接原厂屏时该帧原义可能显示怪值。 */
+        {
+            int32_t bw = g_diag_b_weight_centi_t;
+            int32_t aw = g_torque_ok ? g_torque.weight_corr_centi_t : 0;
+            if (bw > 30000) bw = 30000; if (bw < -30000) bw = -30000;
+            if (aw > 30000) aw = 30000; if (aw < -30000) aw = -30000;
+            e[0] = (uint8_t)(bw & 0xFF); e[1] = (uint8_t)((bw >> 8) & 0xFF);
+            e[2] = (uint8_t)(g_diag_b_p2_001mpa & 0xFFu);
+            e[3] = (uint8_t)(g_diag_b_p2_001mpa >> 8);
+            e[4] = g_diag_b_ok ? 0xB1u : 0u;
+            e[5] = g_sec_state == 0x03u ? 6u : g_sec_state == 0x05u ? 5u : 0u;
+            e[6] = (uint8_t)(aw & 0xFF); e[7] = (uint8_t)((aw >> 8) & 0xFF);
+        }
         (void)can_send(0x2C8u, e);
     }
 }
